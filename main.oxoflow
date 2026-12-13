@@ -961,7 +961,7 @@ depends_on = ["sra_to_samplesheet"]
 when = 'wc_lines(".fetchngs/sra_ids.txt") > 0'
 target = true
 shell = """
-set -eu
+set -euo pipefail
 out={output[0]}
 mkdir -p {config.out_dir}/ngs/samplesheet
 ids=$(cat "{input}")
@@ -999,7 +999,7 @@ output = ["{config.out_dir}/ngs/samplesheet/id_mappings.csv"]
 depends_on = ["sra_to_samplesheet"]
 when = 'wc_lines(".fetchngs/sra_ids.txt") > 0'
 shell = """
-set -eu
+set -euo pipefail
 out={output[0]}
 mkdir -p {config.out_dir}/ngs/samplesheet
 ids=$(cat "{input}")
