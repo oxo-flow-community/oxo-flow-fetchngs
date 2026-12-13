@@ -148,6 +148,36 @@ class CheckIdsTest(unittest.TestCase):
             self.assertIn("sample selection", result.stderr)
             self.assertTrue(all(path is None for path in outputs))
 
+    def test_custom_ena_fields_must_include_the_minimal_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, outputs = self.run_check(
+                tmp, "SRR1\n", selected="SRR1"
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # A direct check with a custom list missing fastq_ftp must fail.
+            ids = os.path.join(tmp, "ids.txt")
+            out = os.path.join(tmp, "o.txt")
+            sra = os.path.join(tmp, "s.txt")
+            pride = os.path.join(tmp, "p.txt")
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(SCRIPTS, "check_ids.py"),
+                    ids,
+                    out,
+                    sra,
+                    pride,
+                    "--selected",
+                    "SRR1",
+                    "--ena-metadata-fields",
+                    "run_accession,experiment_accession,library_layout,fastq_md5",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Minimally required fields", result.stderr)
+
     def test_rejects_short_pride_and_lowercase(self):
         with tempfile.TemporaryDirectory() as tmp:
             result, outputs = self.run_check(tmp, "PXD00001\nsrr1\n")
@@ -265,8 +295,8 @@ class SamplesheetTest(unittest.TestCase):
             tsv = self.make_runinfo(tmp, [run_row()])
             rows, _ = self.run_samplesheet(tmp, tsv, download_method="sratools")
             values = dict(zip(rows[0], rows[1]))
-            self.assertTrue(values["fastq_1"].endswith("/SRX1_SRR1.fastq_1.fastq.gz"))
-            self.assertTrue(values["fastq_2"].endswith("/SRX1_SRR1.fastq_2.fastq.gz"))
+            self.assertTrue(values["fastq_1"].endswith("/SRX1_SRR1_1.fastq.gz"))
+            self.assertTrue(values["fastq_2"].endswith("/SRX1_SRR1_2.fastq.gz"))
 
     def test_mag_5_columns_short_and_long_reads(self):
         rows_in = [
@@ -369,7 +399,8 @@ class SamplesheetTest(unittest.TestCase):
             self.assertEqual(rows[0][-3:], ["geo_status", "geo_sample", "geo_series"])
             values = dict(zip(rows[0], rows[1]))
             self.assertEqual(values["geo_series"], "GSE1")
-            maps = open(os.path.join(tmp, "maps.csv")).read().splitlines()
+            with open(os.path.join(tmp, "maps.csv")) as fin:
+                maps = fin.read().splitlines()
             self.assertEqual(maps[0], '"sample","run_accession","geo_series"')
             self.assertEqual(maps[1], '"liver","SRR1","GSE1"')
 
@@ -667,6 +698,96 @@ class InlineShellContractTest(unittest.TestCase):
         self.assertIn('set -eu\npridepy stream-files-metadata', workflow)
 
 
+class OwnershipTest(unittest.TestCase):
+    def write_runinfo(self, tmp, name, rows):
+        path = os.path.join(tmp, name)
+        write_tsv(path, rows)
+        return path
+
+    def test_overlapping_experiment_and_run_are_deduped(self):
+        row = run_row()
+        with tempfile.TemporaryDirectory() as tmp:
+            metadata = os.path.join(tmp, "metadata")
+            os.makedirs(metadata)
+            self.write_runinfo(metadata, "SRX1.runinfo_ftp.tsv", [row])
+            # A run id resolves to its experiment, so its table repeats the row.
+            self.write_runinfo(metadata, "SRR1.runinfo_ftp.tsv", [row])
+            ids = os.path.join(tmp, "sra_ids.txt")
+            with open(ids, "w") as fout:
+                fout.write("SRX1\nSRR1\n")
+            owners = os.path.join(tmp, "run_owner.tsv")
+            subprocess.run(
+                [sys.executable, os.path.join(SCRIPTS, "run_ownership.py"), ids, metadata, owners],
+                check=True,
+            )
+            with open(owners) as fin:
+                self.assertEqual(
+                    fin.read().splitlines(),
+                    ["run_accession\towner_sample", "SRR1\tSRX1"],
+                )
+
+            # The first id owns the run; the later overlapping id owns nothing.
+            for sample, expected_rows in (("SRX1", 1), ("SRR1", 0)):
+                owned = os.path.join(tmp, sample + ".owned.tsv")
+                subprocess.run(
+                    [
+                        sys.executable,
+                        os.path.join(SCRIPTS, "apply_ownership.py"),
+                        os.path.join(metadata, sample + ".runinfo_ftp.tsv"),
+                        sample,
+                        owners,
+                        owned,
+                    ],
+                    check=True,
+                )
+                with open(owned) as fin:
+                    self.assertEqual(len(fin.read().splitlines()), 1 + expected_rows)
+
+                sheet = os.path.join(tmp, sample + ".samplesheet.csv")
+                maps = os.path.join(tmp, sample + ".mappings.csv")
+                subprocess.run(
+                    [
+                        sys.executable,
+                        os.path.join(SCRIPTS, "sra_to_samplesheet.py"),
+                        owned,
+                        sheet,
+                        maps,
+                        os.path.join(tmp, "results"),
+                        "",
+                        "auto",
+                        "experiment_accession",
+                        "ftp",
+                        "",
+                        "false",
+                    ],
+                    check=True,
+                )
+                with open(sheet) as fin:
+                    # header + one data row for the owner, a zero-byte file for
+                    # the fully shadowed id
+                    self.assertEqual(
+                        len(fin.read().splitlines()), 2 if expected_rows else 0
+                    )
+
+    def test_first_id_in_the_manifest_wins(self):
+        row = run_row()
+        with tempfile.TemporaryDirectory() as tmp:
+            metadata = os.path.join(tmp, "metadata")
+            os.makedirs(metadata)
+            self.write_runinfo(metadata, "SRX1.runinfo_ftp.tsv", [row])
+            self.write_runinfo(metadata, "SRR1.runinfo_ftp.tsv", [row])
+            ids = os.path.join(tmp, "sra_ids.txt")
+            with open(ids, "w") as fout:
+                fout.write("SRR1\nSRX1\n")
+            owners = os.path.join(tmp, "run_owner.tsv")
+            subprocess.run(
+                [sys.executable, os.path.join(SCRIPTS, "run_ownership.py"), ids, metadata, owners],
+                check=True,
+            )
+            with open(owners) as fin:
+                self.assertEqual(fin.read().splitlines()[-1], "SRR1\tSRR1")
+
+
 class ShellHelpersTest(unittest.TestCase):
     def test_sample_name_prefix_reads_the_mapping(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -690,15 +811,90 @@ class ShellHelpersTest(unittest.TestCase):
             )
             self.assertEqual(result.stdout.strip(), "SRX1_SRR1")
 
+    def stub_vdb_config(self, tmp, body):
+        bin_dir = os.path.join(tmp, "bin")
+        os.makedirs(bin_dir)
+        stub = os.path.join(bin_dir, "vdb-config")
+        with open(stub, "w") as fout:
+            fout.write("#!/usr/bin/env bash\n" + body)
+        os.chmod(stub, 0o755)
+        return dict(os.environ, PATH=bin_dir + os.pathsep + os.environ["PATH"])
+
+    def test_field_of_treats_absent_columns_as_empty(self):
+        command = (
+            'header=$(printf "id\\tfastq_1\\tsingle_end"); '
+            'source scripts/runinfo_columns.sh; '
+            'c=$(col_of fastq_aspera); '
+            'printf "[%s]\\n" "$(field_of \'SRX1_SRR1\\tftp://a\\tfalse\' "$c")"'
+        )
+        result = subprocess.run(
+            ["bash", "-c", command], cwd=ROOT, capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "[]")
+
+    def test_ftp_fallback_script_handles_missing_fastq_aspera(self):
+        md5_x = "9dd4e461268c8034f5c8564e155c67a6"
+        header = ["id", "run_accession", "fastq_1", "fastq_2", "md5_1", "md5_2", "single_end"]
+        row = {
+            "id": "SRX1_SRR1",
+            "run_accession": "SRR1",
+            "fastq_1": "ftp://example/SRR1_1.fastq.gz",
+            "fastq_2": "ftp://example/SRR1_2.fastq.gz",
+            "md5_1": md5_x,
+            "md5_2": md5_x,
+            "single_end": "false",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tsv = os.path.join(tmp, "SRX1.runinfo_ftp.tsv")
+            write_tsv(tsv, [row], header)
+            out_dir = os.path.join(tmp, "results")
+            bin_dir = os.path.join(tmp, "bin")
+            os.makedirs(bin_dir)
+            stub = os.path.join(bin_dir, "wget")
+            with open(stub, "w") as fout:
+                fout.write(
+                    "#!/usr/bin/env bash\n"
+                    "out=''\n"
+                    "while [ $# -gt 0 ]; do\n"
+                    "  case \"$1\" in\n"
+                    "    -O) out=\"$2\"; shift 2 ;;\n"
+                    "    *) shift ;;\n"
+                    "  esac\n"
+                    "done\n"
+                    "printf 'x' > \"$out\"\n"
+                )
+            os.chmod(stub, 0o755)
+            env = dict(os.environ, PATH=bin_dir + os.pathsep + os.environ["PATH"])
+            result = subprocess.run(
+                [
+                    "bash",
+                    os.path.join(SCRIPTS, "sra_fastq_ftp_aspera_runs.sh"),
+                    tsv,
+                    out_dir,
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            fastq_dir = os.path.join(out_dir, "ngs", "fastq")
+            self.assertTrue(os.path.isfile(os.path.join(fastq_dir, "SRX1_SRR1_1.fastq.gz")))
+            self.assertTrue(os.path.isfile(os.path.join(fastq_dir, "SRX1_SRR1_2.fastq.gz")))
+            self.assertTrue(os.path.isfile(os.path.join(fastq_dir, "md5", "SRX1_SRR1_1.fastq.gz.md5")))
+
     def test_ncbi_settings_creates_one_file(self):
         with tempfile.TemporaryDirectory() as tmp:
+            env = self.stub_vdb_config(tmp, "exit 1\n")
             command = (
                 'source scripts/ncbi_settings.sh; '
                 'ncbi_settings "' + tmp + '/ngs/custom"; '
-                'printf "%s\n" "$NCBI_SETTINGS"; cat "$NCBI_SETTINGS"'
+                'printf "%s\\n" "$NCBI_SETTINGS"; cat "$NCBI_SETTINGS"'
             )
             result = subprocess.run(
-                ["bash", "-c", command], cwd=ROOT, capture_output=True, text=True, check=True
+                ["bash", "-c", command], cwd=ROOT, capture_output=True, text=True,
+                check=True, env=env,
             )
             lines = result.stdout.splitlines()
             self.assertTrue(lines[0].endswith("user-settings.mkfg"))
@@ -708,6 +904,23 @@ class ShellHelpersTest(unittest.TestCase):
                 len([name for name in os.listdir(os.path.join(tmp, "ngs", "custom")) if name.startswith("user-settings")]),
                 1,
             )
+
+    def test_ncbi_settings_copies_an_existing_user_settings_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            existing = os.path.join(tmp, "existing.mkfg")
+            with open(existing, "w") as fout:
+                fout.write('existing-user-setting = "kept"\n')
+            env = self.stub_vdb_config(tmp, "printf '\"%s\"\\n' " + repr(existing) + "\n")
+            command = (
+                'source scripts/ncbi_settings.sh; '
+                'ncbi_settings "' + tmp + '/ngs/custom"; '
+                'cat "$NCBI_SETTINGS"'
+            )
+            result = subprocess.run(
+                ["bash", "-c", command], cwd=ROOT, capture_output=True, text=True,
+                check=True, env=env,
+            )
+            self.assertEqual(result.stdout, 'existing-user-setting = "kept"\n')
 
 
 class PrideSelectionTest(unittest.TestCase):

@@ -36,7 +36,10 @@ mkdir -p "$fastq_dir"
 source scripts/ncbi_settings.sh
 source scripts/sample_name_prefix.sh
 custom_dir=$(dirname "$fastq_dir")/custom
-ncbi_settings "$custom_dir"
+case "$custom_dir" in
+    /*) ;;
+    *) custom_dir="$PWD/$custom_dir" ;;
+esac
 
 # Upstream certificate handling (SRATOOLS_FASTERQDUMP script block)
 key_file=""
@@ -49,9 +52,7 @@ fi
 
 # Resolve column indices from the header (default ENA metadata fields)
 header=$(head -n 1 "$tsv")
-col_of() {
-    printf '%s\n' "$header" | tr '\t' '\n' | grep -nx "$1" | cut -d: -f1
-}
+source scripts/runinfo_columns.sh
 c_id=$(col_of id)
 c_run=$(col_of run_accession)
 c_fq1=$(col_of fastq_1)
@@ -66,7 +67,7 @@ tail -n +2 "$tsv" | while read -r line; do
     run_id=$(printf '%s' "$line" | cut -f "$c_id")
     run=$(printf '%s' "$line" | cut -f "$c_run")
     fq1=$(printf '%s' "$line" | cut -f "$c_fq1")
-    fasp=$(printf '%s' "$line" | cut -f "$c_fasp")
+    fasp=$(field_of "$line" "$c_fasp")
     se=$(printf '%s' "$line" | cut -f "$c_se")
     if [ "$fallback" = "true" ] && { [ -n "$fq1" ] || [ -n "$fasp" ]; }; then
         # This run has download links: it is handled by the ftp branch
@@ -88,6 +89,8 @@ tail -n +2 "$tsv" | while read -r line; do
     mkdir -p "$d"
     (
         cd "$d"
+        # Lazy shared settings, as in sra_prefetch_runs.sh.
+        ncbi_settings "$custom_dir"
         # Upstream 2.0.0 SRATOOLS_FASTERQDUMP: the outfile is always
         # <prefix>.fastq; for paired-end runs the "third file" (the outfile
         # itself) is moved out of pigz' *.fastq glob — the workaround for the

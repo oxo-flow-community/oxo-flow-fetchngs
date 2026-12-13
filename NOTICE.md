@@ -46,4 +46,8 @@ port-side implementations of upstream Groovy logic (not verbatim copies):
                                 subworkflows/local/channel_sra_create_csv/main.nf)
   - pride_files_to_download.py (filesToDownload / categoryOf of
                                 subworkflows/local/pride_fetch/main.nf)
-  - check_ids.py               (assets/schema_input.json patterns)
+  - check_ids.py               (assets/schema_input.json patterns and the
+                                PIPELINE_INITIALISATION field checks)
+  - run_ownership.py / apply_ownership.py (ch_sra_metadata.unique() dedup)
+  - runinfo_columns.sh, ncbi_settings.sh, sample_name_prefix.sh (shared
+                                rule-shell helpers)

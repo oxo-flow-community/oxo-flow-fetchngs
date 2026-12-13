@@ -30,9 +30,7 @@ source scripts/sample_name_prefix.sh
 
 # Resolve column indices from the header (default ENA metadata fields)
 header=$(head -n 1 "$tsv")
-col_of() {
-    printf '%s\n' "$header" | tr '\t' '\n' | grep -nx "$1" | cut -d: -f1
-}
+source scripts/runinfo_columns.sh
 c_id=$(col_of id)
 c_run=$(col_of run_accession)
 c_fq1=$(col_of fastq_1)
@@ -48,7 +46,7 @@ tail -n +2 "$tsv" | while read -r line; do
     run=$(printf '%s' "$line" | cut -f "$c_run")
     fq1=$(printf '%s' "$line" | cut -f "$c_fq1")
     md51=$(printf '%s' "$line" | cut -f "$c_md51")
-    fasp=$(printf '%s' "$line" | cut -f "$c_fasp")
+    fasp=$(field_of "$line" "$c_fasp")
     if [ -n "$fasp" ]; then
         echo "INFO: ${run_id} has a fasp link; handled by sra_fastq_aspera, skipping here" >&2
         continue

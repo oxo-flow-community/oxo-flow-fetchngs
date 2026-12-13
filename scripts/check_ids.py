@@ -37,6 +37,16 @@ ID_ERROR = (
     "Please provide one valid SRA, ENA, DDBJ, GEO or PRIDE identifier per "
     "line, with no header or other columns"
 )
+# Upstream sraCheckENAMetadataFields: the minimal fields needed to download
+# FastQ files and build the samplesheet. `sra_ids_to_runinfo.py` additionally
+# requires run_accession.
+REQUIRED_ENA_FIELDS = [
+    "run_accession",
+    "experiment_accession",
+    "library_layout",
+    "fastq_ftp",
+    "fastq_md5",
+]
 
 
 def is_valid_id(db_id):
@@ -64,7 +74,23 @@ def main():
         help="comma-separated selected sample names (engine samples_list); "
         "absent = every id in the file",
     )
+    parser.add_argument(
+        "--ena-metadata-fields",
+        default="",
+        help="custom ENA metadata field list; must include the minimal fields",
+    )
     args = parser.parse_args()
+
+    if args.ena_metadata_fields:
+        fields = {field.strip().lower() for field in args.ena_metadata_fields.split(",")}
+        missing = [field for field in REQUIRED_ENA_FIELDS if field not in fields]
+        if missing:
+            sys.exit(
+                "Invalid option: '{}'. Minimally required fields for "
+                "'--ena_metadata_fields': '{}'".format(
+                    args.ena_metadata_fields, ",".join(REQUIRED_ENA_FIELDS)
+                )
+            )
 
     ids = []
     seen = set()

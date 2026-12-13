@@ -52,6 +52,13 @@ grep -q "results/ngs/fastq" "$tmpdir/dry-default.txt"
 grep -q "results/ngs/samplesheet/samplesheet.csv" "$tmpdir/dry-default.txt"
 grep -q ".fetchngs/sra_ids.txt" "$tmpdir/dry-default.txt"
 grep -q ".fetchngs/pride_ids.txt" "$tmpdir/dry-default.txt"
+# upstream 2.0.0 routes link-less runs to sra-tools under every method: the
+# per-run fallback is on by default
+grep -q "sra_prefetch_fallback_sra_SRR9984183" "$tmpdir/dry-default.txt"
+grep -q "sra_fastq_sratools_fallback_sra_SRR9984183" "$tmpdir/dry-default.txt"
+# overlapping accessions are collapsed by the ownership rules
+grep -q "sra_run_ownership" "$tmpdir/dry-default.txt"
+grep -q "sra_apply_ownership_sra_SRR9984183" "$tmpdir/dry-default.txt"
 
 echo "==> dry-run: PRIDE-only selection"
 "$OXO" dry-run main.oxoflow --samples PXD000001 > "$tmpdir/dry-pride.txt" 2>&1
@@ -88,6 +95,8 @@ grep -q "sra_fastq_fastqdl_sra_SRR9984183" "$tmpdir/dry-fastqdl.txt"
 grep -q -- "--protocol https" "$tmpdir/dry-fastqdl.txt"
 "$OXO" dry-run main.oxoflow --sra_tools_fallback true > "$tmpdir/dry-fallback.txt" 2>&1
 grep -q "sra_prefetch_fallback_sra_SRR9984183" "$tmpdir/dry-fallback.txt"
+"$OXO" dry-run main.oxoflow --sra_tools_fallback false > "$tmpdir/dry-nofallback.txt" 2>&1
+! grep -q "sra_prefetch_fallback_sra_SRR9984183" "$tmpdir/dry-nofallback.txt"
 
 echo "==> invalid options fail fast (aws excluded, unknown pipeline/category)"
 if "$OXO" dry-run main.oxoflow --download_method aws > "$tmpdir/aws.txt" 2>&1; then
@@ -100,6 +109,11 @@ if "$OXO" dry-run main.oxoflow --nf_core_pipeline not_a_pipeline > "$tmpdir/pipe
     exit 1
 fi
 grep -q "invalid value" "$tmpdir/pipeline.txt"
+if "$OXO" dry-run main.oxoflow --proteomics_file_categories NOPE > "$tmpdir/categories.txt" 2>&1; then
+    echo "unknown proteomics category must be rejected at the config boundary"
+    exit 1
+fi
+grep -q "invalid value 'NOPE'" "$tmpdir/categories.txt"
 python3 scripts/pride_files_to_download.py test/fixtures/pride_files.json NOPE > "$tmpdir/pride.txt" 2>&1 && {
     echo "unknown proteomics category must be rejected"
     exit 1

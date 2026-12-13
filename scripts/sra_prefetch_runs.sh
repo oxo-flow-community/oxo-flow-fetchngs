@@ -35,7 +35,10 @@ mkdir -p "$sra_dir"
 # published under ngs/custom (sra_dir = <out>/ngs/sra/<sample>).
 source scripts/ncbi_settings.sh
 custom_dir=$(dirname "$(dirname "$sra_dir")")/custom
-ncbi_settings "$custom_dir"
+case "$custom_dir" in
+    /*) ;;
+    *) custom_dir="$PWD/$custom_dir" ;;
+esac
 
 # Upstream certificate handling (SRATOOLS_PREFETCH shell block)
 cert_args=""
@@ -48,9 +51,7 @@ fi
 
 # Resolve column indices from the header (default ENA metadata fields)
 header=$(head -n 1 "$tsv")
-col_of() {
-    printf '%s\n' "$header" | tr '\t' '\n' | grep -nx "$1" | cut -d: -f1
-}
+source scripts/runinfo_columns.sh
 c_run=$(col_of run_accession)
 c_fq1=$(col_of fastq_1)
 c_fasp=$(col_of fastq_aspera)
@@ -64,7 +65,7 @@ source scripts/retry_with_backoff.sh
 tail -n +2 "$tsv" | while read -r line; do
     run=$(printf '%s' "$line" | cut -f "$c_run")
     fq1=$(printf '%s' "$line" | cut -f "$c_fq1")
-    fasp=$(printf '%s' "$line" | cut -f "$c_fasp")
+    fasp=$(field_of "$line" "$c_fasp")
     if [ "$fallback" = "true" ] && { [ -n "$fq1" ] || [ -n "$fasp" ]; }; then
         # This run has download links: it is handled by the ftp branch
         continue
@@ -75,6 +76,9 @@ tail -n +2 "$tsv" | while read -r line; do
     fi
     (
         cd "$sra_dir"
+        # Create the shared NCBI settings lazily: a fully linked ftp/aspera
+        # cohort must not publish ngs/custom when no run reaches sra-tools.
+        ncbi_settings "$custom_dir"
         # Upstream 2.0.0 SRATOOLS_PREFETCH script block echoes the effective
         # retry policy (args2) and the final prefetch arguments.
         echo "5 1 100"

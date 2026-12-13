@@ -12,9 +12,9 @@ Upstream 2.0.0 keeps the CHANNEL_SRA_CREATE_CSV subworkflow
        (prefix = `sample_name` from --sample_names, else `<experiment>_<run>`)
      - sratools arm (fasterq-dump 3.2.1, `--split-files --outfile
        <prefix>.fastq` + the `exclude_third` mv): single-end
-       `<prefix>.fastq.gz`, paired-end `<prefix>.fastq_1.fastq.gz` /
-       `<prefix>.fastq_2.fastq.gz` (the '#' path bug workaround,
-       ncbi/sra-tools#865)
+       `<prefix>.fastq.gz`, paired-end `<prefix>_1.fastq.gz` /
+       `<prefix>_2.fastq.gz` (the third/outfile is moved aside; the
+       '.'-in-path workaround, ncbi/sra-tools#865)
      - fastq-dl arm: the fastq-dl module's own names, keyed by the run
        accession: `<run>[_1|_2].fastq.gz` (single-end `<run>.fastq.gz`)
    With `--skip_download` no FastQ file is produced, so the ENA FTP/Aspera
@@ -109,9 +109,12 @@ def fastq_names(row, branch, prefix):
     """FastQ file names per branch (see module docstring)."""
     single_end = row.get("single_end") == "true"
     if branch == "sratools":
+        # fasterq-dump --split-files writes <prefix>_1.fastq / <prefix>_2.fastq
+        # (and the <prefix>.fastq "third file", moved aside by the rule);
+        # pigz then yields <prefix>_1.fastq.gz / <prefix>_2.fastq.gz.
         if single_end:
             return "{}.fastq.gz".format(prefix), ""
-        return "{}.fastq_1.fastq.gz".format(prefix), "{}.fastq_2.fastq.gz".format(prefix)
+        return "{}_1.fastq.gz".format(prefix), "{}_2.fastq.gz".format(prefix)
     if branch == "fastq-dl":
         run = row.get("run_accession") or row.get("id")
         if single_end:
@@ -274,7 +277,12 @@ def main():
         header = list(reader.fieldnames)
         rows = [dict(row) for row in reader]
     if not rows:
-        sys.exit("No run rows found in {}".format(tsv_in))
+        # A fully shadowed input id (its runs are owned by an earlier,
+        # overlapping accession) has no rows: write empty intermediates so
+        # the aggregate rules can skip them without a missing-output error.
+        open(samplesheet_out, "w").close()
+        open(mappings_out, "w").close()
+        return
 
     lookup_by_run = read_lookup(sample_names_map)
     lookup_fields = []
