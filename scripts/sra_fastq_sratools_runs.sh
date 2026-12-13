@@ -31,6 +31,18 @@ name_map="${5:-}"
 
 mkdir -p "$fastq_dir"
 
+# fasterq-dump runs from a per-run temp dir, so the prefetch path and the
+# output directory must be absolute before the subshell changes directory
+# (out_dir is relative in the Docker workdir).
+case "$sra_dir" in
+    /*) ;;
+    *) sra_dir="$PWD/$sra_dir" ;;
+esac
+case "$fastq_dir" in
+    /*) ;;
+    *) fastq_dir="$PWD/$fastq_dir" ;;
+esac
+
 # Upstream CUSTOM_SRATOOLSNCBISETTINGS: one NCBI settings file per pipeline,
 # published under ngs/custom (fastq_dir = <out>/ngs/fastq).
 source scripts/ncbi_settings.sh
@@ -86,6 +98,9 @@ tail -n +2 "$tsv" | while read -r line; do
         exit 1
     fi
     d=".fd_$(basename "$sra_dir")_${run}"
+    # A failed attempt may leave a partial temp dir behind; start clean so
+    # engine retries cannot mix stale files into the output.
+    rm -rf "$d"
     mkdir -p "$d"
     (
         cd "$d"

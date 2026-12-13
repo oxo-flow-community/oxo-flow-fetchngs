@@ -556,9 +556,10 @@ docker = "community.wave.seqera.io/library/gzip_wget:041a8ba200c3fa3f"
 # the explicit `--download_method sratools` mode sends ALL runs here, which
 # is what this when-gated branch implements. The per-run fallback itself is
 # ported as a when-gated branch (sra_prefetch_fallback +
-# sra_fastq_sratools_fallback, off by default via sra_tools_fallback = false
-# so the default plan is unchanged); without it, ftp-method runs without
-# FTP links are skipped with a warning (see sra_fastq_ftp).
+# sra_fastq_sratools_fallback, on by default via sra_tools_fallback = true
+# to match upstream's per-run triage; set false to opt out, in which case
+# ftp-method runs without FTP links are skipped with a warning (see
+# sra_fastq_ftp).
 # Prefetch writes a per-run directory results/ngs/sra/<id>/<run_accession>/
 # (upstream: sra-tools 3.2.1 prefetch emits ETL directories, output
 # path("${id}", type: 'dir'), under the unpublished work directory). The
@@ -646,8 +647,8 @@ docker = "community.wave.seqera.io/library/sra-tools_curl:c1e36977de327cd2"
 # Converts the prefetched SRA records (per-run directories written by
 # sra-tools 3.2.1) into compressed FastQ with the upstream 2.0.0 naming:
 # `--outfile <prefix>.fastq` for both layouts (`--split-files` yields
-# `<prefix>.fastq_1/_2` for paired runs; prefix = sample_name or
-# <experiment>_<run>), the paired "third file" moved aside by the upstream
+# `<prefix>_1.fastq.gz` / `<prefix>_2.fastq.gz` for paired runs; prefix =
+# sample_name or <experiment>_<run>), the paired "third file" moved aside by the upstream
 # `mv $outfile $prefix || echo 'No third file'` guard — the workaround for
 # the '.'-in-path bug (ncbi/sra-tools#865) — then pigz. Files land in
 # ngs/fastq/ and the samplesheet references the actual per-branch file names
@@ -670,6 +671,18 @@ sra_dir="{config.out_dir}/ngs/sra/{sample}"
 fastq_dir="{config.out_dir}/ngs/fastq"
 name_map="{config.out_dir}/ngs/metadata/sample_names.tsv"
 mkdir -p "$fastq_dir"
+
+# fasterq-dump runs from a per-run temp dir, so the prefetch path and the
+# output directory must be absolute before the subshell changes directory
+# (out_dir is relative in the Docker workdir).
+case "$sra_dir" in
+    /*) ;;
+    *) sra_dir="$PWD/$sra_dir" ;;
+esac
+case "$fastq_dir" in
+    /*) ;;
+    *) fastq_dir="$PWD/$fastq_dir" ;;
+esac
 
 # Shared NCBI settings (fasterq-dump requires them too)
 source scripts/ncbi_settings.sh
@@ -699,6 +712,9 @@ tail -n +2 "$tsv" | while read -r line; do
         exit 1
     fi
     d=".fd_{sample}_${run}"
+    # A failed attempt may leave a partial temp dir behind; start clean so
+    # engine retries cannot mix stale files into the output.
+    rm -rf "$d"
     mkdir -p "$d"
     (
         cd "$d"
@@ -830,8 +846,9 @@ docker = "community.wave.seqera.io/library/fastq-dl:4.0.1--0758300a069ba945"
 # fasterq-dump per run (branch condition `!meta.fastq_aspera && !meta.fastq_1`)
 # — for download_method = 'ftp', 'aspera' AND 'fastq-dl' alike. oxo-flow
 # cannot branch per row, so the triage is ported as when-gated branches:
-# off by default for 'ftp'/'aspera' (plan-stable), on by default for
-# 'fastq-dl'. When enabled, these two rules prefetch exactly that subset and
+# on by default for 'ftp'/'aspera' (sra_tools_fallback = true, matching
+# upstream) and for 'fastq-dl'. Set sra_tools_fallback = false to opt out.
+# When enabled, these two rules prefetch exactly that subset and
 # the FTP rule keeps downloading the runs that do have links; under 'aspera'
 # the FTP-link-but-no-fasp subset is downloaded by
 # sra_fastq_ftp_aspera_fallback. Like upstream (which passes params.dbgap_key
@@ -1048,8 +1065,9 @@ docker = "quay.io/biocontainers/aspera-cli:4.28.0--hdfd78af_0"
 #
 # With download_method = 'aspera', runs that have an FTP link (fastq_1) but
 # no fasp link (fastq_aspera) are sent to the FTP process per run. Ported as
-# a when-gated branch (same toggle as the sra-tools fallback), off by default
-# so the default plan is unchanged. Same no-outputs convention as
+# a when-gated branch (same toggle as the sra-tools fallback), on by default
+# via sra_tools_fallback = true (set false to opt out). Same no-outputs
+# convention as
 # sra_fastq_ftp / sra_fastq_aspera: the produced file set is data-dependent;
 # the md5sum verification inside the command is the correctness gate.
 # ---------------------------------------------------------------------------

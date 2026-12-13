@@ -697,6 +697,18 @@ class InlineShellContractTest(unittest.TestCase):
         self.assertIn('set -eu\n# Per-sample temp file', workflow)
         self.assertIn('set -eu\npridepy stream-files-metadata', workflow)
 
+    def test_fasterq_branches_absolutize_the_prefetch_path(self):
+        # Both the inline default branch and the shared script `cd` into a
+        # per-run temp dir before calling fasterq-dump.
+        with open(os.path.join(ROOT, "main.oxoflow"), encoding="utf-8") as fin:
+            workflow = fin.read()
+        self.assertIn('sra_dir="$PWD/$sra_dir"', workflow)
+        self.assertIn('fastq_dir="$PWD/$fastq_dir"', workflow)
+        with open(os.path.join(SCRIPTS, "sra_fastq_sratools_runs.sh"), encoding="utf-8") as fin:
+            script = fin.read()
+        self.assertIn('sra_dir="$PWD/$sra_dir"', script)
+        self.assertIn('fastq_dir="$PWD/$fastq_dir"', script)
+
 
 class OwnershipTest(unittest.TestCase):
     def write_runinfo(self, tmp, name, rows):
@@ -832,6 +844,92 @@ class ShellHelpersTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "[]")
+
+    def test_fasterq_runs_from_an_absolute_prefetch_path(self):
+        # fasterq-dump runs in a per-run temp dir; a relative out_dir must not
+        # leak into the prefetch path after the subshell `cd`.
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            sra_run = os.path.join(tmp, "results", "ngs", "sra", "SRX1", "SRR1")
+            os.makedirs(sra_run)
+            with open(os.path.join(sra_run, "SRR1.sra"), "w") as fout:
+                fout.write("x")
+            tsv = os.path.join(tmp, "results", "ngs", "metadata", "SRX1.runinfo_ftp.tsv")
+            os.makedirs(os.path.dirname(tsv))
+            write_tsv(tsv, [run_row()])
+
+            bin_dir = os.path.join(tmp, "bin")
+            os.makedirs(bin_dir)
+            record = os.path.join(tmp, "fasterq.tsv")
+            fasterq = os.path.join(bin_dir, "fasterq-dump")
+            with open(fasterq, "w") as fout:
+                fout.write(
+                    "#!/usr/bin/env bash\n"
+                    'out=""\n'
+                    'prev=""\n'
+                    'for arg in "$@"; do\n'
+                    '  if [ "$prev" = "--outfile" ]; then out="$arg"; fi\n'
+                    '  prev="$arg"\n'
+                    'done\n'
+                    'printf "%s\\n" "${@: -1}" > "$RECORD"\n'
+                    'prefix="${out%.fastq}"\n'
+                    'printf "x" > "$out"\n'
+                    'printf "x" > "${prefix}_1.fastq"\n'
+                    'printf "x" > "${prefix}_2.fastq"\n'
+                )
+            os.chmod(fasterq, 0o755)
+            pigz = os.path.join(bin_dir, "pigz")
+            with open(pigz, "w") as fout:
+                fout.write(
+                    "#!/usr/bin/env bash\n"
+                    'for arg in "$@"; do\n'
+                    '  case "$arg" in\n'
+                    '    --*|[0-9]*) continue ;;\n'
+                    '  esac\n'
+                    '  printf "x" > "$arg.gz"\n'
+                    'done\n'
+                )
+            os.chmod(pigz, 0o755)
+
+            rel = lambda path: os.path.relpath(path, ROOT)
+            # A failed attempted leaves the temp dir behind; the retry must
+            # not mix its files into the output.
+            stale_dir = os.path.join(ROOT, ".fd_SRX1_SRR1")
+            os.makedirs(stale_dir, exist_ok=True)
+            with open(os.path.join(stale_dir, "stale.fastq"), "w") as fout:
+                fout.write("x")
+            env = dict(
+                os.environ,
+                PATH=bin_dir + os.pathsep + os.environ["PATH"],
+                RECORD=record,
+            )
+            result = subprocess.run(
+                [
+                    "bash",
+                    os.path.join(SCRIPTS, "sra_fastq_sratools_runs.sh"),
+                    rel(tsv),
+                    rel(os.path.dirname(sra_run)),
+                    rel(os.path.join(tmp, "results", "ngs", "fastq")),
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(record) as fin:
+                last_arg = fin.read().strip()
+            self.assertTrue(os.path.isabs(last_arg), last_arg)
+            self.assertEqual(
+                os.path.realpath(last_arg), os.path.realpath(sra_run)
+            )
+            # fasterq-dump's --split-files names: <prefix>_1.fastq.gz /
+            # <prefix>_2.fastq.gz (no .fastq_1 suffix).
+            fastq_dir = os.path.join(tmp, "results", "ngs", "fastq")
+            self.assertTrue(os.path.isfile(os.path.join(fastq_dir, "SRX1_SRR1_1.fastq.gz")))
+            self.assertTrue(os.path.isfile(os.path.join(fastq_dir, "SRX1_SRR1_2.fastq.gz")))
+            self.assertFalse(os.path.exists(os.path.join(fastq_dir, "SRX1_SRR1.fastq_1.fastq.gz")))
+            self.assertFalse(os.path.exists(os.path.join(fastq_dir, "stale.fastq.gz")))
+            self.assertFalse(os.path.exists(stale_dir))
 
     def test_ftp_fallback_script_handles_missing_fastq_aspera(self):
         md5_x = "9dd4e461268c8034f5c8564e155c67a6"
