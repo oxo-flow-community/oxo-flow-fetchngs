@@ -267,12 +267,13 @@ branches.
 ## Known limitations
 
 - The ids used for per-id expansion must be declared in the matching
-  `[[sample_groups]]` source (`sra` / `pride`) and should match
-  `[config] input` validated by `check_ids`. The two group names are
-  significant — the rules route by `wildcard.group` — so a
-  `--samples @sheet.tsv` override must also use the group names `sra` and
-  `pride`; ids are routed by the group they are declared in, so keep PXD ids
-  in `pride` and SRA/ENA/DDBJ/GEO ids in `sra`.
+  `[[sample_groups]]` source (`sra` / `pride`). `[config] input` is validated
+  in full by `check_ids`, but the groups are the effective channel, so keep
+  the file and the groups in sync for permanent edits (a `--samples
+  @sheet.tsv` override replaces the domain without editing either). The two
+  group names are significant — the rules route by `wildcard.group` — so a
+  sheet override must also use `sra` and `pride`; keep PXD ids in `pride` and
+  SRA/ENA/DDBJ/GEO ids in `sra`.
 - The sra-tools, Aspera and fastq-dl download methods are ported as
   when-gated branches (`download_method = "sratools"` / `"aspera"` /
   `"fastq-dl"`); the upstream **per-run** triage is ported as when-gated
