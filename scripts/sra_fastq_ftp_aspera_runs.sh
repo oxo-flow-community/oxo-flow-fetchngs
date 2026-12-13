@@ -1,29 +1,32 @@
 #!/usr/bin/env bash
 # Shared per-run FTP download loop for the when-gated branches of the
-# oxo-flow-fetchngs port (upstream SRA_FASTQ_FTP, 1.13.0: wget 1.25.0 with the
-# PR 325 wait flags `-t 5 -nv -w 5 --random-wait -c -T 60`, Seqera Wave image):
+# oxo-flow-fetchngs port (upstream SRA_FASTQ_FTP, nf-core/fetchngs 2.0.0:
+# wget 1.25.0 with the PR 325 wait flags `-t 5 -nv -w 5 --random-wait -c -T 60`,
+# Seqera Wave image):
 #   - sra_fastq_ftp_aspera_fallback  (download_method = 'aspera', sra_tools_fallback)
 # The default-config rule (sra_fastq_ftp in main.oxoflow) carries the same
 # logic inline: its rendered command is frozen by the byte-identical dry-run
 # contract, so new branches live here instead (same pattern as
 # sra_prefetch_runs.sh / sra_fastq_sratools_runs.sh).
 #
-# Usage: sra_fastq_ftp_aspera_runs.sh <runinfo_ftp.tsv> <out_dir>
+# Usage: sra_fastq_ftp_aspera_runs.sh <runinfo_ftp.tsv> <out_dir> [sample_names_map]
 # Processes exactly the rows upstream's `branch` sends to the FTP arm when
 # download_method = 'aspera': runs that have an FTP link (fastq_1) but NO
 # fasp link (fastq_aspera). The runinfo tsv is partitioned with the sibling
 # rules of the same toggle: rows with a fasp link are downloaded by
 # sra_fastq_aspera, rows with neither link are prefetched by
 # sra_prefetch_fallback / sra_fastq_sratools_fallback — every run is
-# downloaded exactly once, by whichever branch upstream's `branch` would
-# pick.
+# downloaded exactly once, by whichever branch upstream's `branch` would pick.
 set -eu
 
 tsv="${1:?runinfo tsv required}"
 out_dir="${2:?out dir required}"
-fastq_dir="$out_dir/fastq"
+name_map="${3:-}"
+fastq_dir="$out_dir/ngs/fastq"
 md5_dir="$fastq_dir/md5"
 mkdir -p "$fastq_dir" "$md5_dir"
+
+source scripts/sample_name_prefix.sh
 
 # Resolve column indices from the header (default ENA metadata fields)
 header=$(head -n 1 "$tsv")
@@ -31,6 +34,7 @@ col_of() {
     printf '%s\n' "$header" | tr '\t' '\n' | grep -nx "$1" | cut -d: -f1
 }
 c_id=$(col_of id)
+c_run=$(col_of run_accession)
 c_fq1=$(col_of fastq_1)
 c_fq2=$(col_of fastq_2)
 c_md51=$(col_of md5_1)
@@ -41,6 +45,7 @@ c_fasp=$(col_of fastq_aspera)
 # One row per run: download each FastQ file and verify its md5sum
 tail -n +2 "$tsv" | while read -r line; do
     run_id=$(printf '%s' "$line" | cut -f "$c_id")
+    run=$(printf '%s' "$line" | cut -f "$c_run")
     fq1=$(printf '%s' "$line" | cut -f "$c_fq1")
     md51=$(printf '%s' "$line" | cut -f "$c_md51")
     fasp=$(printf '%s' "$line" | cut -f "$c_fasp")
@@ -52,6 +57,7 @@ tail -n +2 "$tsv" | while read -r line; do
         echo "INFO: no FTP link for ${run_id}; handled by the sra-tools fallback (sra_prefetch_fallback), skipping here" >&2
         continue
     fi
+    prefix=$(sample_name_prefix "$run" "$run_id" "$name_map")
     # Download only when the file is absent or fails its md5 (idempotent
     # re-runs; live: wget -c appended corrupt proxy data to a complete
     # staged file and the subsequent md5 check failed).
@@ -69,11 +75,11 @@ tail -n +2 "$tsv" | while read -r line; do
     }
     se=$(printf '%s' "$line" | cut -f "$c_se")
     if [ "$se" = "true" ]; then
-        fetch_verified "$fq1" "$fastq_dir/${run_id}.fastq.gz" "$md51"
+        fetch_verified "$fq1" "$fastq_dir/${prefix}.fastq.gz" "$md51"
     else
         fq2=$(printf '%s' "$line" | cut -f "$c_fq2")
         md52=$(printf '%s' "$line" | cut -f "$c_md52")
-        fetch_verified "$fq1" "$fastq_dir/${run_id}_1.fastq.gz" "$md51"
-        fetch_verified "$fq2" "$fastq_dir/${run_id}_2.fastq.gz" "$md52"
+        fetch_verified "$fq1" "$fastq_dir/${prefix}_1.fastq.gz" "$md51"
+        fetch_verified "$fq2" "$fastq_dir/${prefix}_2.fastq.gz" "$md52"
     fi
 done
