@@ -74,8 +74,9 @@ ena_metadata_fields = ""
 # Download method, one of 'ftp' (upstream default), 'sratools', 'aspera' or
 # 'fastq-dl'. Upstream 2.0.0 also accepts 'aws' (SRA mirror on AWS); that
 # branch is not ported — see the README exclusion note.
-# Each method gates its own branch of download rules; the default 'ftp'
-# plan is unchanged when the other branches are off.
+# Each method gates its own branch of download rules. The ftp/aspera
+# defaults also enable the upstream per-run sra-tools fallback
+# (sra_tools_fallback = true); set it false to opt out.
 download_method = { default = "ftp", choices = ["ftp", "sratools", "aspera", "fastq-dl"] }
 # Additional arguments passed to fastq-dl when download_method = 'fastq-dl',
 # e.g. '--protocol https' (upstream --extra_fastqdl_args). Empty by default.
