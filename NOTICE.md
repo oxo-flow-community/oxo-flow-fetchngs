@@ -2,8 +2,8 @@ oxo-flow-fetchngs
 Copyright (c) 2026 oxo-flow-community
 
 This pipeline is a port of nf-core/fetchngs
-(https://github.com/nf-core/fetchngs), version 1.13.0 (commit
-955c892d80927cee633765e6e390f9cc6b7235c9), whose LICENSE at the ported tag
+(https://github.com/nf-core/fetchngs), version 2.0.0 (commit
+a41a9e370a3731188c713ac1a374ea10084f2491), whose LICENSE at the ported tag
 records the copyright holder as "The nf-core/fetchngs team". The named
 individual authors Harshil Patel, Moritz E. Beber and Jose
 Espinosa-Carrasco are retained here as attribution: they are the copyright
@@ -27,12 +27,23 @@ Upstream license
 This port is derived from nf-core/fetchngs under the MIT license.
 The upstream LICENSE is included **verbatim** in this repository at
 LICENSE.upstream — fetched from the upstream repository at the ported
-1.13.0 tag (blob 9797c0342aee91c241ef77376928e3ac3194e38d). (Apache-2.0
+2.0.0 tag (blob 9797c0342aee91c241ef77376928e3ac3194e38d). (Apache-2.0
 §4(d): attribution notices from the Source form must be retained.)
 
 The helper scripts in scripts/ are copies of files distributed
 with nf-core/fetchngs (MIT license, The nf-core/fetchngs team):
-  - sra_ids_to_runinfo.py    (bin/)
-  - sra_runinfo_to_ftp.py    (bin/)
+  - sra_ids_to_runinfo.py      (bin/, 2.0.0 ENA retry/empty-reply handling)
+  - sra_runinfo_to_ftp.py      (bin/)
   - multiqc_mappings_config.py (bin/)
----------------------------------------------------------------------
+  - sra_ncbi_lookup.py         (bin/, 2.0.0 NCBI GEO lookup used by --sample_names)
+
+port-side implementations of upstream Groovy logic (not verbatim copies):
+  - sample_names.py            (resolveSampleNames + sampleName* helpers and the
+                                PIPELINE_INITIALISATION checks of
+                                subworkflows/local/sra_fetch_fastq/main.nf and
+                                utils_nfcore_fetchngs_pipeline/main.nf)
+  - sra_to_samplesheet.py      (buildPipelineMap of
+                                subworkflows/local/channel_sra_create_csv/main.nf)
+  - pride_files_to_download.py (filesToDownload / categoryOf of
+                                subworkflows/local/pride_fetch/main.nf)
+  - check_ids.py               (assets/schema_input.json patterns)
