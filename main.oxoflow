@@ -64,8 +64,8 @@ on_error = 'bash scripts/pipeline_completion.sh failed "{config.email}" "{config
 [config]
 # File containing SRA/ENA/GEO/DDBJ identifiers, one per line (upstream --input).
 # Keep in sync with the [[sample_groups]] list below: check_ids validates this
-# file, the sample source drives the per-id expansion. Add extra ids on the
-# CLI with `oxo-flow run main.oxoflow --sample <ID>`.
+# file, the sample source drives the per-id expansion. Add extra ids to the
+# [[sample_groups]] list below (and keep this file in sync).
 input = "test/fixtures/ids.txt"
 out_dir = "results"
 # Comma-separated ENA metadata fields; empty = upstream default field list.

@@ -51,8 +51,7 @@ cd oxo-flow-fetchngs
   archives, so no genome FASTA, annotation or indices are required. The only
   input is an ids file: one SRA/ENA/DDBJ/GEO accession per line (`[config]
   input`, default `test/fixtures/ids.txt`), kept in sync with the
-  `[[sample_groups]]` sample source (extra ids can be added with
-  `--sample <ID>` on the CLI).
+  `[[sample_groups]]` sample source (add ids by extending that list).
 - **Compute** — up to 2 CPUs / 12 GB per rule: the FastQ-download rules
   (`sra_fastq_ftp`, `sra_fastq_fastqdl` and `sra_fastq_ftp_aspera_fallback`
   2 threads / 12 GB, `sra_fastq_sratools` 2 threads / 8 GB) are the
@@ -158,7 +157,7 @@ that the default path touches.
 
 | Upstream process/rule | oxo-flow rule | Tool (version) | Notes |
 |---|---|---|---|
-| PIPELINE_INITIALISATION (id validation + id channel) | `check_ids` | python 3.9.5 | In 1.12.0 this was the `isSraId` Groovy check of PIPELINE_INITIALISATION; in 1.13.0 upstream validates `--input` against the items pattern of `assets/schema_input.json` via the nf-schema plugin's `samplesheetToList` — the regex is byte-identical in both, and oxo-flow has no schema plugin, so `scripts/check_ids.py` remains the port-side enforcement point: validation regex, mixture/empty errors and deduplication ported 1:1; outputs `results/pipeline_info/input_ids.txt`. The ids channel itself is expanded from the workflow sample source (`[[sample_groups]]`, add ids via `--sample`); keep `[config] input` in sync. |
+| PIPELINE_INITIALISATION (id validation + id channel) | `check_ids` | python 3.9.5 | In 1.12.0 this was the `isSraId` Groovy check of PIPELINE_INITIALISATION; in 1.13.0 upstream validates `--input` against the items pattern of `assets/schema_input.json` via the nf-schema plugin's `samplesheetToList` — the regex is byte-identical in both, and oxo-flow has no schema plugin, so `scripts/check_ids.py` remains the port-side enforcement point: validation regex, mixture/empty errors and deduplication ported 1:1; outputs `results/pipeline_info/input_ids.txt`. The ids channel itself is expanded from the workflow sample source (`[[sample_groups]]`; add ids there); keep `[config] input` in sync. |
 | SRA_IDS_TO_RUNINFO | `sra_ids_to_runinfo` | python 3.9.5 (`quay.io/biocontainers/python:3.9--1`) | Upstream `echo ${id} > id.txt; sra_ids_to_runinfo.py id.txt <id>.runinfo.tsv` verbatim; `--ena_metadata_fields` flag emitted only when set (same conditional), and since 1.13.0 (PR 381) upstream quotes the list and collapses whitespace around the commas — ported as a quoted bash array so field lists cannot word-split. One instance per input id (upstream: one process per id). The intermediate `.runinfo.tsv` lands in `results/metadata/` (upstream leaves it unpublished in the workdir; oxo-flow requires declared outputs for the DAG contract). |
 | SRA_RUNINFO_TO_FTP | `sra_runinfo_to_ftp` | python 3.9.5 | `sra_runinfo_to_ftp.py` verbatim; output `<id>.runinfo_ftp.tsv` → `results/metadata/` (published upstream). |
 | SRA_FASTQ_FTP | `sra_fastq_ftp` | wget 1.25.0 (`community.wave.seqera.io/library/gzip_wget:041a8ba200c3fa3f`, the upstream 1.13.0 Seqera Wave image bundling gzip 1.14 + wget 1.25.0), md5sum (coreutils, in the same image) | wget flags `-t 5 -nv -w 5 --random-wait -c -T 60` (1.13.0 added the `-w 5 --random-wait` wait flags, PR 325), `-O <exp>_<run>[_1|_2].fastq.gz` naming and `echo md5 … | md5sum -c` verification byte-identical; fastq → `results/fastq/`, md5 → `results/fastq/md5/` (upstream publishDir patterns). Per-run row parsing replaces the Groovy channel `branch`; **no outputs declared** because the produced file set (single- vs paired-end, per-run names) is data-dependent — md5 verification in the command is the correctness gate (same as upstream). Runs without FTP links are skipped with a warning in the default config; with `sra_tools_fallback = true` they are handled by the per-run sratools fallback rules below (the upstream `branch` triage, ported as a when-gated branch — off by default so the default plan is unchanged). |
@@ -179,7 +178,7 @@ that the default path touches.
 | publishDir / `--publish_dir_mode` | n/a | — | oxo-flow has no publishDir; outputs are declared directly at their `results/…` paths. |
 
 Known limitations: the ids used for per-id expansion must be declared in the
-sample source (`[[sample_groups]]`, or `--sample` on the CLI) and should match
+sample source (`[[sample_groups]]`) and should match
 `[config] input` validated by `check_ids`. The sra-tools, Aspera and fastq-dl
 download methods are ported as when-gated branches (`download_method =
 "sratools"` / `"aspera"` / `"fastq-dl"`); the upstream **per-run** triage is
