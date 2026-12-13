@@ -1,0 +1,771 @@
+#!/usr/bin/env python3
+"""Focused tests for the oxo-flow-fetchngs port helper scripts.
+
+Run from the repository root with `python3 -m unittest discover -s test -p
+'test_*.py' -v` (test/run.sh does this). The upstream 2.0.0 scripts carry
+their own offline `--self-test` checks, which are also exercised here.
+"""
+
+import csv
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS = os.path.join(ROOT, "scripts")
+sys.path.insert(0, SCRIPTS)
+
+import sample_names  # noqa: E402
+
+
+RUNINFO_HEADER = [
+    "id",
+    "run_accession",
+    "experiment_accession",
+    "sample_accession",
+    "secondary_sample_accession",
+    "study_accession",
+    "secondary_study_accession",
+    "library_layout",
+    "library_strategy",
+    "instrument_platform",
+    "scientific_name",
+    "sample_title",
+    "experiment_title",
+    "fastq_1",
+    "fastq_2",
+    "md5_1",
+    "md5_2",
+    "single_end",
+    "fastq_aspera",
+]
+
+
+def run_row(**overrides):
+    row = dict.fromkeys(RUNINFO_HEADER, "")
+    row.update(
+        {
+            "id": "SRX1_SRR1",
+            "run_accession": "SRR1",
+            "experiment_accession": "SRX1",
+            "sample_accession": "SAMN1",
+            "study_accession": "PRJNA1",
+            "secondary_study_accession": "SRP1",
+            "library_layout": "PAIRED",
+            "library_strategy": "RNA-Seq",
+            "instrument_platform": "ILLUMINA",
+            "scientific_name": "Homo sapiens",
+            "fastq_1": "ftp.sra.ebi.ac.uk/vol1/SRR1_1.fastq.gz",
+            "fastq_2": "ftp.sra.ebi.ac.uk/vol1/SRR1_2.fastq.gz",
+            "md5_1": "aaa",
+            "md5_2": "bbb",
+            "single_end": "false",
+            "fastq_aspera": "fasp.sra.ebi.ac.uk:/vol1/SRR1_1.fastq.gz;fasp.sra.ebi.ac.uk:/vol1/SRR1_2.fastq.gz",
+        }
+    )
+    row.update(overrides)
+    return row
+
+
+def write_tsv(path, rows, header=RUNINFO_HEADER):
+    with open(path, "w", newline="") as fout:
+        writer = csv.DictWriter(fout, fieldnames=header, delimiter="\t", lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def write_sample_names(path, rows, delimiter=","):
+    with open(path, "w", newline="") as fout:
+        writer = csv.DictWriter(fout, fieldnames=["accession", "name", "sample"], delimiter=delimiter)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+class CheckIdsTest(unittest.TestCase):
+    def run_check(self, tmp, content, selected=None):
+        ids = os.path.join(tmp, "ids.txt")
+        out = os.path.join(tmp, "out.txt")
+        sra = os.path.join(tmp, "sra.txt")
+        pride = os.path.join(tmp, "pride.txt")
+        with open(ids, "w") as fout:
+            fout.write(content)
+        command = [sys.executable, os.path.join(SCRIPTS, "check_ids.py"), ids, out, sra, pride]
+        if selected is not None:
+            command += ["--selected", selected]
+        result = subprocess.run(command, capture_output=True, text=True)
+        outputs = []
+        for path in (out, sra, pride):
+            if os.path.exists(path):
+                with open(path) as fin:
+                    outputs.append(fin.read().splitlines())
+            else:
+                outputs.append(None)
+        return result, outputs
+
+    def test_accepts_sra_and_pride_ids_and_splits_by_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, (all_ids, sra_ids, pride_ids) = self.run_check(
+                tmp, "SRR1\nPXD000001\nSRR1\n\nGSM123\n"
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(all_ids, ["SRR1", "PXD000001", "GSM123"])
+            self.assertEqual(sra_ids, ["SRR1", "GSM123"])
+            self.assertEqual(pride_ids, ["PXD000001"])
+
+    def test_selected_samples_filter_the_source_lists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, (all_ids, sra_ids, pride_ids) = self.run_check(
+                tmp,
+                "SRR1\nSRR2\nPXD000001\n",
+                selected="SRR1,PXD000001",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # the manifests follow the selected sample domain
+            self.assertEqual(all_ids, ["SRR1", "PXD000001"])
+            self.assertEqual(sra_ids, ["SRR1"])
+            self.assertEqual(pride_ids, ["PXD000001"])
+
+    def test_selected_sample_can_come_from_a_sheet_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, (all_ids, sra_ids, pride_ids) = self.run_check(
+                tmp,
+                "SRR1\nPXD000001\n",
+                selected="SRX9504942",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # the sheet's sample is the effective channel even when the
+            # fixture ids file does not list it
+            self.assertEqual(all_ids, ["SRX9504942"])
+            self.assertEqual(sra_ids, ["SRX9504942"])
+            self.assertEqual(pride_ids, [])
+
+    def test_invalid_selected_sample_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, outputs = self.run_check(tmp, "SRR1\n", selected="not-an-id")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("sample selection", result.stderr)
+            self.assertTrue(all(path is None for path in outputs))
+
+    def test_rejects_short_pride_and_lowercase(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, outputs = self.run_check(tmp, "PXD00001\nsrr1\n")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("PRIDE", result.stderr)
+            self.assertTrue(all(path is None for path in outputs))
+
+
+class RuninfoTest(unittest.TestCase):
+    def test_self_tests_pass(self):
+        for script in ("sra_ids_to_runinfo.py", "sra_ncbi_lookup.py"):
+            result = subprocess.run(
+                [sys.executable, "-I", os.path.join(SCRIPTS, script), "--self-test"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("self-test passed", result.stdout)
+
+    def test_runinfo_to_ftp_uses_unix_newlines_and_one_header(self):
+        raw_header = [
+            "run_accession",
+            "experiment_accession",
+            "library_layout",
+            "fastq_ftp",
+            "fastq_md5",
+        ]
+        raw = {
+            "run_accession": "SRR1",
+            "experiment_accession": "SRX1",
+            "library_layout": "PAIRED",
+            "fastq_ftp": "ftp.sra.ebi.ac.uk/vol1/SRR1_1.fastq.gz;ftp.sra.ebi.ac.uk/vol1/SRR1_2.fastq.gz",
+            "fastq_md5": "aaa;bbb",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, "SRX1.runinfo.tsv")
+            out = os.path.join(tmp, "SRX1.runinfo_ftp.tsv")
+            write_tsv(source, [raw], raw_header)
+            subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(SCRIPTS, "sra_runinfo_to_ftp.py"),
+                    source,
+                    out,
+                ],
+                check=True,
+            )
+            with open(out, "rb") as fin:
+                data = fin.read()
+            self.assertNotIn(b"\r", data)
+            lines = data.decode().splitlines()
+            self.assertEqual(lines[0].split("\t")[0], "id")
+            self.assertEqual(lines[0].count("run_accession"), 1)
+            self.assertEqual(lines[1].split("\t")[:2], ["SRX1_SRR1", "SRR1"])
+
+
+class SamplesheetTest(unittest.TestCase):
+    def make_runinfo(self, tmp, rows):
+        path = os.path.join(tmp, "SRX1.runinfo_ftp.tsv")
+        write_tsv(path, rows)
+        return path
+
+    def run_samplesheet(self, tmp, tsv, pipeline="", mapping="", download_method="ftp",
+                        lookup="", skip="false"):
+        out = os.path.join(tmp, "sheet.csv")
+        mappings = os.path.join(tmp, "maps.csv")
+        subprocess.run(
+            [
+                sys.executable,
+                os.path.join(SCRIPTS, "sra_to_samplesheet.py"),
+                tsv,
+                out,
+                mappings,
+                os.path.join(tmp, "results"),
+                pipeline,
+                "auto",
+                mapping,
+                download_method,
+                lookup,
+                skip,
+            ],
+            check=True,
+        )
+        with open(out, newline="") as fin:
+            return list(csv.reader(fin)), mappings
+
+    def test_default_names_and_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tsv = self.make_runinfo(tmp, [run_row()])
+            rows, _ = self.run_samplesheet(tmp, tsv)
+            header, values = rows[0], rows[1]
+            self.assertEqual(header[:2], ["sample", "fastq_1"])
+            self.assertEqual(values[0], "SRX1")
+            self.assertTrue(values[1].endswith("/ngs/fastq/SRX1_SRR1_1.fastq.gz"))
+            self.assertTrue(values[2].endswith("/ngs/fastq/SRX1_SRR1_2.fastq.gz"))
+
+    def test_skip_download_keeps_ena_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tsv = self.make_runinfo(tmp, [run_row()])
+            rows, _ = self.run_samplesheet(tmp, tsv, skip="true")
+            values = dict(zip(rows[0], rows[1]))
+            self.assertEqual(values["fastq_1"], "ftp.sra.ebi.ac.uk/vol1/SRR1_1.fastq.gz")
+            self.assertEqual(values["fastq_2"], "ftp.sra.ebi.ac.uk/vol1/SRR1_2.fastq.gz")
+
+    def test_mag_with_skip_download_keeps_ena_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tsv = self.make_runinfo(tmp, [run_row()])
+            rows, _ = self.run_samplesheet(tmp, tsv, pipeline="mag", skip="true")
+            values = dict(zip(rows[0], rows[1]))
+            self.assertEqual(values["short_reads_1"], "ftp.sra.ebi.ac.uk/vol1/SRR1_1.fastq.gz")
+            self.assertEqual(values["short_reads_2"], "ftp.sra.ebi.ac.uk/vol1/SRR1_2.fastq.gz")
+
+    def test_sratools_naming_is_fasterq_style(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tsv = self.make_runinfo(tmp, [run_row()])
+            rows, _ = self.run_samplesheet(tmp, tsv, download_method="sratools")
+            values = dict(zip(rows[0], rows[1]))
+            self.assertTrue(values["fastq_1"].endswith("/SRX1_SRR1.fastq_1.fastq.gz"))
+            self.assertTrue(values["fastq_2"].endswith("/SRX1_SRR1.fastq_2.fastq.gz"))
+
+    def test_mag_5_columns_short_and_long_reads(self):
+        rows_in = [
+            run_row(),
+            run_row(
+                id="SRX2_SRR2",
+                run_accession="SRR2",
+                experiment_accession="SRX2",
+                study_accession="PRJNA2",
+                instrument_platform="OXFORD_NANOPORE",
+                fastq_2="",
+                md5_2="",
+                single_end="true",
+            ),
+            run_row(
+                id="SRX3_SRR3",
+                run_accession="SRR3",
+                experiment_accession="SRX3",
+                study_accession="PRJNA3",
+                instrument_platform="PACBIO_SMRT",
+                fastq_2="",
+                md5_2="",
+                single_end="true",
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            tsv = self.make_runinfo(tmp, rows_in)
+            rows, _ = self.run_samplesheet(tmp, tsv, pipeline="mag")
+            self.assertEqual(
+                rows[0][:8],
+                [
+                    "sample",
+                    "run",
+                    "group",
+                    "short_reads_1",
+                    "short_reads_2",
+                    "short_reads_platform",
+                    "long_reads",
+                    "long_reads_platform",
+                ],
+            )
+            by_run = {row[1]: dict(zip(rows[0], row)) for row in rows[1:]}
+            self.assertEqual(by_run["SRR1"]["short_reads_platform"], "ILLUMINA")
+            self.assertTrue(by_run["SRR1"]["short_reads_1"].endswith("SRX1_SRR1_1.fastq.gz"))
+            self.assertTrue(by_run["SRR2"]["long_reads"].endswith("SRX2_SRR2.fastq.gz"))
+            self.assertEqual(by_run["SRR2"]["long_reads_platform"], "OXFORD_NANOPORE")
+            self.assertEqual(by_run["SRR2"]["short_reads_1"], "")
+            self.assertTrue(by_run["SRR3"]["long_reads"].endswith("SRX3_SRR3.fastq.gz"))
+            self.assertEqual(by_run["SRR3"]["long_reads_platform"], "")
+            self.assertEqual(by_run["SRR1"]["group"], "PRJNA1")
+
+    def test_detaxizer_one_row_per_run(self):
+        rows_in = [run_row(), run_row(id="SRX2_SRR2", run_accession="SRR2", experiment_accession="SRX2", instrument_platform="OXFORD_NANOPORE", fastq_2="", single_end="true")]
+        with tempfile.TemporaryDirectory() as tmp:
+            tsv = self.make_runinfo(tmp, rows_in)
+            rows, _ = self.run_samplesheet(tmp, tsv, pipeline="detaxizer")
+            self.assertEqual(
+                rows[0][:4],
+                ["sample", "short_reads_fastq_1", "short_reads_fastq_2", "long_reads_fastq_1"],
+            )
+            values = dict(zip(rows[0], rows[1]))
+            self.assertEqual(values["sample"], "SRX1_SRR1")
+            values2 = dict(zip(rows[0], rows[2]))
+            self.assertEqual(values2["sample"], "SRX2_SRR2")
+            self.assertEqual(values2["short_reads_fastq_1"], "")
+            self.assertTrue(values2["long_reads_fastq_1"].endswith("SRX2_SRR2.fastq.gz"))
+
+    def test_viralmetagenome_sample_is_run_and_group_is_experiment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tsv = self.make_runinfo(tmp, [run_row()])
+            rows, _ = self.run_samplesheet(tmp, tsv, pipeline="viralmetagenome")
+            self.assertEqual(rows[0][:4], ["sample", "group", "fastq_1", "fastq_2"])
+            values = dict(zip(rows[0], rows[1]))
+            self.assertEqual(values["sample"], "SRR1")
+            self.assertEqual(values["group"], "SRX1")
+
+    def test_sample_names_prefix_and_label(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tsv = self.make_runinfo(tmp, [run_row()])
+            lookup = os.path.join(tmp, "sample_names.tsv")
+            with open(lookup, "w", newline="") as fout:
+                writer = csv.writer(fout, delimiter="\t", lineterminator="\n")
+                writer.writerow(["run_accession", "sample_name", "sample_label"])
+                writer.writerow(["SRR1", "SRR1_liver", "liver"])
+            rows, _ = self.run_samplesheet(tmp, tsv, lookup=lookup)
+            values = dict(zip(rows[0], rows[1]))
+            self.assertEqual(values["sample"], "liver")
+            self.assertTrue(values["fastq_1"].endswith("/ngs/fastq/SRR1_liver_1.fastq.gz"))
+            self.assertNotIn("geo_series", rows[0])
+
+    def test_sample_names_lookup_columns_are_appended(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tsv = self.make_runinfo(tmp, [run_row()])
+            lookup = os.path.join(tmp, "sample_names.tsv")
+            with open(lookup, "w", newline="") as fout:
+                writer = csv.writer(fout, delimiter="\t", lineterminator="\n")
+                writer.writerow(["run_accession", "sample_name", "sample_label", "geo_status", "geo_sample", "geo_series"])
+                writer.writerow(["SRR1", "SRR1_liver", "liver", "found", "GSM1", "GSE1"])
+            rows, _ = self.run_samplesheet(tmp, tsv, lookup=lookup, mapping="run_accession,geo_series")
+            self.assertEqual(rows[0][-3:], ["geo_status", "geo_sample", "geo_series"])
+            values = dict(zip(rows[0], rows[1]))
+            self.assertEqual(values["geo_series"], "GSE1")
+            maps = open(os.path.join(tmp, "maps.csv")).read().splitlines()
+            self.assertEqual(maps[0], '"sample","run_accession","geo_series"')
+            self.assertEqual(maps[1], '"liver","SRR1","GSE1"')
+
+    def test_sample_names_with_skip_download_uses_labels_and_ena_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tsv = self.make_runinfo(tmp, [run_row()])
+            lookup = os.path.join(tmp, "sample_names.tsv")
+            with open(lookup, "w", newline="") as fout:
+                writer = csv.writer(fout, delimiter="\t", lineterminator="\n")
+                writer.writerow(["run_accession", "sample_name", "sample_label", "geo_status"])
+                writer.writerow(["SRR1", "SRR1_liver", "liver", "found"])
+            rows, _ = self.run_samplesheet(tmp, tsv, lookup=lookup, skip="true")
+            values = dict(zip(rows[0], rows[1]))
+            self.assertEqual(values["sample"], "liver")
+            self.assertEqual(values["fastq_1"], "ftp.sra.ebi.ac.uk/vol1/SRR1_1.fastq.gz")
+            self.assertEqual(values["geo_status"], "found")
+
+    def test_mapping_fields_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tsv = self.make_runinfo(tmp, [run_row()])
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(SCRIPTS, "sra_to_samplesheet.py"),
+                    tsv,
+                    os.path.join(tmp, "sheet.csv"),
+                    os.path.join(tmp, "maps.csv"),
+                    os.path.join(tmp, "results"),
+                    "",
+                    "auto",
+                    "not_a_column",
+                    "ftp",
+                    "",
+                    "false",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Invalid option for '--sample_mapping_fields'", result.stderr)
+
+
+class SampleNamesTest(unittest.TestCase):
+    def meta(self, **overrides):
+        meta = {
+            "id": "SRX1_SRR1",
+            "run_accession": "SRR1",
+            "experiment_accession": "SRX1",
+            "sample_accession": "SAMN1",
+            "secondary_sample_accession": "SRS1",
+            "study_accession": "PRJNA1",
+            "secondary_study_accession": "SRP1",
+            "library_strategy": "RNA-Seq",
+            "single_end": False,
+            "scientific_name": "Homo sapiens",
+            "sample_title": "liver",
+            "experiment_title": "RNA-Seq of liver",
+        }
+        meta.update(overrides)
+        return meta
+
+    def test_parse_csv_and_tsv_and_bom_crlf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = os.path.join(tmp, "names.csv")
+            with open(csv_path, "w", newline="") as fout:
+                fout.write("accession,name,sample\nSRR1,{run_accession}_liver,\nSRX2,0001,{geo_sample|experiment_accession}_x\n")
+            rows = sample_names.parse_sample_names(csv_path)
+            self.assertEqual(
+                rows,
+                [
+                    {"accession": "SRR1", "name": "{run_accession}_liver", "sample": None},
+                    {"accession": "SRX2", "name": "0001", "sample": "{geo_sample|experiment_accession}_x"},
+                ],
+            )
+            tsv_path = os.path.join(tmp, "names.tsv")
+            with open(tsv_path, "wb") as fout:
+                fout.write(b"\xef\xbb\xbfaccession\tname\r\nGSM1\t{run_accession}\r\n")
+            rows = sample_names.parse_sample_names(tsv_path)
+            self.assertEqual(rows[0]["accession"], "GSM1")
+            self.assertIsNone(rows[0]["sample"])
+
+    def test_parse_rejects_bad_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "bad.csv")
+            write_sample_names(
+                path,
+                [
+                    {"accession": "SRR1", "name": "P0.ESC", "sample": ""},
+                    {"accession": "SRR2", "name": "{scientific_name|}", "sample": ""},
+                ],
+            )
+            with self.assertRaises(sample_names.SampleNamesError) as error:
+                sample_names.parse_sample_names(path)
+            self.assertIn("Error for field 'name' (P0.ESC)", str(error.exception))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "dup.csv")
+            write_sample_names(
+                path,
+                [
+                    {"accession": "SRR1", "name": "first", "sample": ""},
+                    {"accession": "SRR1", "name": "second", "sample": ""},
+                ],
+            )
+            with self.assertRaises(sample_names.SampleNamesError) as error:
+                sample_names.parse_sample_names(path)
+            self.assertIn("Detected duplicate entries", str(error.exception))
+
+    def test_check_rejects_fastqdl_and_unknown_fields(self):
+        rows = [{"accession": "SRR1", "name": "{collection_date}", "sample": None}]
+        with self.assertRaises(sample_names.SampleNamesError):
+            sample_names.check_sample_names(rows, "fastq-dl", "")
+        with self.assertRaises(sample_names.SampleNamesError):
+            sample_names.check_sample_names(rows, "ftp", "run_accession,experiment_accession")
+        sample_names.check_sample_names(rows, "ftp", "run_accession,collection_date")
+
+    def test_ncbi_lookup_is_needed_only_for_geo_names(self):
+        run_row = [{"accession": "SRR1", "name": "{run_accession}_{scientific_name}", "sample": None}]
+        self.assertFalse(sample_names.sample_names_need_ncbi(run_row))
+        self.assertTrue(
+            sample_names.sample_names_need_ncbi(
+                [{"accession": "GSM1", "name": "{run_accession}", "sample": None}]
+            )
+        )
+        self.assertTrue(
+            sample_names.sample_names_need_ncbi(
+                [{"accession": "SRR1", "name": "{geo_sample|experiment_accession}", "sample": None}]
+            )
+        )
+        self.assertTrue(
+            sample_names.sample_names_need_ncbi(
+                [{"accession": "SRR1", "name": "{run_accession}", "sample": "{ncbi_scientific_name}"}]
+            )
+        )
+
+    def test_resolution_precedence_and_report(self):
+        metas = [
+            self.meta(),
+            self.meta(id="SRX1_SRR2", run_accession="SRR2"),
+            self.meta(id="SRX2_SRR3", run_accession="SRR3", experiment_accession="SRX2"),
+        ]
+        rows = [
+            {"accession": "SRP1", "name": "{run_accession}_study", "sample": None},
+            {"accession": "SRR1", "name": "{run_accession}_run", "sample": None},
+            {"accession": "SRX2", "name": "{run_accession}_experiment", "sample": "group_x"},
+        ]
+        named, report, problems, warnings = sample_names.resolve_sample_names(metas, rows, [])
+        by_run = {meta["run_accession"]: meta for meta in named}
+        self.assertEqual(by_run["SRR1"]["sample_name"], "SRR1_run")
+        self.assertEqual(by_run["SRR2"]["sample_name"], "SRR2_study")
+        self.assertEqual(by_run["SRR3"]["sample_name"], "SRR3_experiment")
+        self.assertEqual(by_run["SRR3"]["sample_label"], "group_x")
+        self.assertEqual(problems, [])
+        report_rows = [line.split("\t") for line in report.splitlines()]
+        self.assertEqual(report_rows[0], sample_names.REPORT_COLUMNS)
+        statuses = {row[0]: row[7] for row in report_rows[1:] if row[0]}
+        self.assertEqual(statuses["SRR1"], "named")
+        self.assertEqual(statuses["SRR2"], "named")
+        self.assertEqual(statuses["SRR3"], "named")
+        self.assertFalse(any(row[7] == "unused" for row in report_rows))
+
+    def test_resolution_detects_collisions(self):
+        metas = [
+            self.meta(id="SRX1_SRR1", run_accession="SRR1", sample_accession="SAMN1"),
+            self.meta(id="SRX1_SRR2", run_accession="SRR2", sample_accession="SAMN2"),
+        ]
+        rows = [
+            {"accession": "SRR1", "name": "same", "sample": "shared"},
+            {"accession": "SRR2", "name": "same", "sample": "shared"},
+        ]
+        named, report, problems, warnings = sample_names.resolve_sample_names(metas, rows, [])
+        self.assertTrue(any("would all write" in problem for problem in problems))
+        # upstream still carries the names in `named`; the run fails before downloads
+        self.assertEqual(named[0]["sample_name"], "same")
+
+    def test_resolution_detects_shared_sample_problems(self):
+        metas = [
+            self.meta(id="SRX1_SRR1", run_accession="SRR1", sample_accession="SAMN1"),
+            self.meta(
+                id="SRX1_SRR2",
+                run_accession="SRR2",
+                sample_accession="SAMN2",
+                single_end=True,
+                library_strategy="WGS",
+            ),
+        ]
+        rows = [
+            {"accession": "SRR1", "name": "{run_accession}_a", "sample": "shared"},
+            {"accession": "SRR2", "name": "{run_accession}_b", "sample": "shared"},
+        ]
+        named, report, problems, warnings = sample_names.resolve_sample_names(metas, rows, [])
+        self.assertTrue(any("mixes single-end and paired-end runs" in problem for problem in problems))
+        self.assertTrue(any("has RNA-Seq and WGS runs" in problem for problem in problems))
+        self.assertTrue(any("groups SAMN1, SAMN2" in warning for warning in warnings))
+
+    def test_resolution_warns_when_one_experiment_spans_samples(self):
+        metas = [
+            self.meta(id="SRX1_SRR1", run_accession="SRR1"),
+            self.meta(id="SRX1_SRR2", run_accession="SRR2"),
+        ]
+        rows = [
+            {"accession": "SRR1", "name": "{run_accession}", "sample": "left"},
+            {"accession": "SRR2", "name": "{run_accession}", "sample": "right"},
+        ]
+        _, _, problems, warnings = sample_names.resolve_sample_names(metas, rows, [])
+        self.assertEqual(problems, [])
+        self.assertTrue(any("2 runs in 2 samples" in warning for warning in warnings))
+
+    def test_resolution_marks_shadowed_row_unused(self):
+        metas = [
+            self.meta(id="SRX1_SRR1", run_accession="SRR1"),
+            self.meta(id="SRX1_SRR2", run_accession="SRR2"),
+        ]
+        rows = [
+            {"accession": "SRX1", "name": "{run_accession}_experiment", "sample": None},
+            {"accession": "SRR1", "name": "{run_accession}_run", "sample": None},
+            {"accession": "SRR2", "name": "{run_accession}_run", "sample": None},
+        ]
+        _, report, problems, warnings = sample_names.resolve_sample_names(metas, rows, [])
+        self.assertEqual(problems, [])
+        unused = [line.split("\t") for line in report.splitlines() if line.split("\t")[7:8] == ["unused"]]
+        self.assertEqual(len(unused), 1)
+        self.assertEqual(unused[0][2], "SRX1")
+
+    def test_ncbi_fields_are_attached(self):
+        metas = [self.meta(), self.meta(id="SRX2_SRR2", run_accession="SRR2", experiment_accession="SRX2")]
+        rows = [{"accession": "GSM100", "name": "{run_accession}_{geo_sample}_{ncbi_scientific_name}", "sample": "{geo_sample}"}]
+        lookup_rows = [
+            {
+                "run_accession": "SRR1",
+                "experiment_accession": "SRX1",
+                "geo_status": "found",
+                "geo_sample": "GSM100",
+                "geo_series": "GSE1",
+                "geo_title": "liver",
+                "geo_organism": "Homo sapiens",
+                "ncbi_scientific_name": "Homo sapiens",
+            }
+        ]
+        named, report, problems, warnings = sample_names.resolve_sample_names(metas, rows, lookup_rows)
+        by_run = {meta["run_accession"]: meta for meta in named}
+        self.assertEqual(by_run["SRR1"]["sample_name"], "SRR1_GSM100_Homo_sapiens")
+        self.assertEqual(by_run["SRR1"]["sample_label"], "GSM100")
+        self.assertEqual(by_run["SRR1"]["geo_series"], "GSE1")
+        self.assertEqual(problems, [])
+
+    def test_geo_multiple_gsm_is_a_problem(self):
+        metas = [self.meta()]
+        rows = [{"accession": "GSM100", "name": "{run_accession}_{geo_sample}", "sample": None}]
+        lookup_rows = [
+            {
+                "run_accession": "SRR1",
+                "experiment_accession": "SRX1",
+                "geo_status": "multiple_gsm",
+                "geo_sample": "GSM100;GSM101",
+                "geo_series": "",
+                "geo_title": "",
+                "geo_organism": "",
+                "ncbi_scientific_name": "",
+            }
+        ]
+        _, _, problems, _ = sample_names.resolve_sample_names(metas, rows, lookup_rows)
+        self.assertTrue(any("GEO links SRX1 to GSM100 and GSM101" in problem for problem in problems))
+
+
+class InlineShellContractTest(unittest.TestCase):
+    def test_download_rules_key_sample_names_by_run_accession(self):
+        with open(os.path.join(ROOT, "main.oxoflow"), encoding="utf-8") as fin:
+            workflow = fin.read()
+        # --sample_names mappings are keyed by run_accession, not by the
+        # <experiment>_<run> id; a lookup by id silently falls back to the
+        # default name (live bug).
+        self.assertNotIn('sample_name_prefix "$run_id" "$run_id"', workflow)
+        self.assertGreaterEqual(workflow.count('sample_name_prefix "$run" "$run_id"'), 2)
+        for name in os.listdir(SCRIPTS):
+            if not name.endswith(".sh"):
+                continue
+            with open(os.path.join(SCRIPTS, name), encoding="utf-8") as fin:
+                script = fin.read()
+            self.assertNotIn('sample_name_prefix "$run_id" "$run_id"', script, name)
+
+    def test_aggregate_rules_use_the_classified_manifest(self):
+        with open(os.path.join(ROOT, "main.oxoflow"), encoding="utf-8") as fin:
+            workflow = fin.read()
+        # Injected samples_<group> keys are pruned when --samples @sheet.tsv
+        # drops the group; aggregate rules must not reference them.
+        self.assertNotIn("samples_sra", workflow)
+        self.assertIn("sra_ids.txt", workflow)
+        self.assertIn("pride_ids.txt", workflow)
+        self.assertIn('--selected', workflow)
+
+    def test_metadata_rules_fail_loudly_through_set_e(self):
+        with open(os.path.join(ROOT, "main.oxoflow"), encoding="utf-8") as fin:
+            workflow = fin.read()
+        self.assertIn('set -eu\n# Per-sample temp file', workflow)
+        self.assertIn('set -eu\npridepy stream-files-metadata', workflow)
+
+
+class ShellHelpersTest(unittest.TestCase):
+    def test_sample_name_prefix_reads_the_mapping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mapping = os.path.join(tmp, "sample_names.tsv")
+            with open(mapping, "w") as fout:
+                fout.write("run_accession\tsample_name\tsample_label\n")
+                fout.write("SRR1\tSRR1_liver\tliver\n")
+                fout.write("SRR10\tSRR10_other\tother\n")
+            command = (
+                'source scripts/sample_name_prefix.sh; '
+                'sample_name_prefix SRR1 SRX1_SRR1 "' + mapping + '"'
+            )
+            result = subprocess.run(
+                ["bash", "-c", command], cwd=ROOT, capture_output=True, text=True, check=True
+            )
+            self.assertEqual(result.stdout.strip(), "SRR1_liver")
+            # No mapping (--sample_names unset): keep the meta.id prefix
+            command = 'source scripts/sample_name_prefix.sh; sample_name_prefix SRR1 SRX1_SRR1 ""'
+            result = subprocess.run(
+                ["bash", "-c", command], cwd=ROOT, capture_output=True, text=True, check=True
+            )
+            self.assertEqual(result.stdout.strip(), "SRX1_SRR1")
+
+    def test_ncbi_settings_creates_one_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            command = (
+                'source scripts/ncbi_settings.sh; '
+                'ncbi_settings "' + tmp + '/ngs/custom"; '
+                'printf "%s\n" "$NCBI_SETTINGS"; cat "$NCBI_SETTINGS"'
+            )
+            result = subprocess.run(
+                ["bash", "-c", command], cwd=ROOT, capture_output=True, text=True, check=True
+            )
+            lines = result.stdout.splitlines()
+            self.assertTrue(lines[0].endswith("user-settings.mkfg"))
+            self.assertIn('/LIBS/GUID = "', result.stdout)
+            self.assertIn('report_instance_identity = "true"', result.stdout)
+            self.assertEqual(
+                len([name for name in os.listdir(os.path.join(tmp, "ngs", "custom")) if name.startswith("user-settings")]),
+                1,
+            )
+
+
+class PrideSelectionTest(unittest.TestCase):
+    def test_selects_categories_plus_sdrf(self):
+        records = [
+            {"fileName": "a.raw", "fileCategory": {"value": "RAW"}},
+            {"fileName": "b.mgf", "fileCategory": {"value": "PEAK"}},
+            {"fileName": "c.sdrf.tsv", "fileCategory": {"value": "EXPERIMENTAL DESIGN"}},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "files.json")
+            import json
+
+            with open(path, "w") as fout:
+                json.dump(records, fout)
+            result = subprocess.run(
+                [sys.executable, os.path.join(SCRIPTS, "pride_files_to_download.py"), path, "RAW"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(result.stdout.splitlines(), ["a.raw", "c.sdrf.tsv"])
+            self.assertEqual(result.stderr, "")
+
+    def test_rejects_unknown_category(self):
+        records = [{"fileName": "a.raw", "fileCategory": {"value": "RAW"}}]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "files.json")
+            import json
+
+            with open(path, "w") as fout:
+                json.dump(records, fout)
+            result = subprocess.run(
+                [sys.executable, os.path.join(SCRIPTS, "pride_files_to_download.py"), path, "RAW,NOPE"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Invalid option for '--proteomics_file_categories'", result.stderr)
+
+    def test_warns_about_missing_category(self):
+        records = [{"fileName": "a.raw", "fileCategory": {"value": "RAW"}}]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "files.json")
+            import json
+
+            with open(path, "w") as fout:
+                json.dump(records, fout)
+            result = subprocess.run(
+                [sys.executable, os.path.join(SCRIPTS, "pride_files_to_download.py"), path, "PEAK"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(result.stdout, "")
+            self.assertIn("No files in categories PEAK", result.stderr)
+            self.assertIn("Available categories: RAW", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
