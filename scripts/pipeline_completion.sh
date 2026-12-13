@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Completion notification for the PIPELINE_COMPLETION port
-# (nf-core/fetchngs 1.13.0 workflow.onComplete + workflow.onError -> the
+# (nf-core/fetchngs 2.0.0 workflow.onComplete + workflow.onError -> the
 # [workflow] on_complete / on_error terminal hooks, engine >= 0.17.0):
 #   - status        completed | failed
 #   - email         completion summary recipient (config.email)
@@ -29,7 +29,7 @@ failed="$5"
 skipped="$6"
 out_dir="$7"
 
-# Upstream workflow.onError (1.13.0): log the troubleshooting hint on failed
+# Upstream workflow.onError (2.0.0, unchanged from 1.13.0): log the troubleshooting hint on failed
 # runs, independent of the email configuration.
 if [ "$status" = "failed" ]; then
     echo "Pipeline failed. Please refer to troubleshooting docs for common issues: https://nf-co.re/docs/running/troubleshooting" >&2
@@ -48,7 +48,7 @@ send_mail() {
     local mail_to="$1"
     local subject body
     subject="[fetchngs] ${status}: ${succeeded} succeeded, ${failed} failed, ${skipped} skipped"
-    body="nf-core/fetchngs 1.13.0 (oxo-flow port) ${status}.
+    body="nf-core/fetchngs 2.0.0 (oxo-flow port) ${status}.
 
 Rules: ${succeeded} succeeded, ${failed} failed, ${skipped} skipped.
 Results: ${out_dir}"

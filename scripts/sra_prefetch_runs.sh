@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Shared per-run sra-tools prefetch loop for the when-gated branches of the
-# oxo-flow-fetchngs port (upstream SRATOOLS_PREFETCH + CUSTOM_SRATOOLSNCBISETTINGS,
-# 1.13.0):
+# oxo-flow-fetchngs port (upstream SRATOOLS_PREFETCH +
+# CUSTOM_SRATOOLSNCBISETTINGS, nf-core/fetchngs 2.0.0):
 #   - sra_prefetch_dbgap     (download_method = 'sratools', dbgap_key set)
 #   - sra_prefetch_fallback  (download_method = 'ftp'/'aspera' + sra_tools_fallback,
 #                             and the per-run triage of download_method = 'fastq-dl')
-# The default-config rules (sra_prefetch / sra_fastq_sratools in main.oxoflow)
-# carry the same logic inline: their rendered command is frozen by the
-# byte-identical dry-run contract, so new branches live here instead.
+# The default-config rule (sra_prefetch in main.oxoflow) carries the same
+# logic inline: its rendered command is frozen by the byte-identical dry-run
+# contract, so new branches live here instead.
 #
 # Usage: sra_prefetch_runs.sh [--fallback] <runinfo_ftp.tsv> <sra_dir> [certificate]
 #   --fallback  only process runs whose metadata has NEITHER an FTP link
@@ -31,13 +31,14 @@ cert="${3:-}"
 
 mkdir -p "$sra_dir"
 
-# Upstream CUSTOM_SRATOOLSNCBISETTINGS: fresh NCBI user settings with a GUID
-# and cloud identity reporting; per-sample file name (shared docker workdir,
-# one rule instance runs this script at a time, keyed off the sra dir).
-base=$(basename "$sra_dir")
-guid=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || date +%s%N)
-printf '/LIBS/GUID = "%s"\n/libs/cloud/report_instance_identity = "true"\n' "$guid" > ".ncbi_${base}.mkfg"
-export NCBI_SETTINGS="$PWD/.ncbi_${base}.mkfg"
+# Upstream CUSTOM_SRATOOLSNCBISETTINGS: one NCBI settings file per pipeline,
+# published under ngs/custom (sra_dir = <out>/ngs/sra/<sample>).
+source scripts/ncbi_settings.sh
+custom_dir=$(dirname "$(dirname "$sra_dir")")/custom
+case "$custom_dir" in
+    /*) ;;
+    *) custom_dir="$PWD/$custom_dir" ;;
+esac
 
 # Upstream certificate handling (SRATOOLS_PREFETCH shell block)
 cert_args=""
@@ -50,9 +51,7 @@ fi
 
 # Resolve column indices from the header (default ENA metadata fields)
 header=$(head -n 1 "$tsv")
-col_of() {
-    printf '%s\n' "$header" | tr '\t' '\n' | grep -nx "$1" | cut -d: -f1
-}
+source scripts/runinfo_columns.sh
 c_run=$(col_of run_accession)
 c_fq1=$(col_of fastq_1)
 c_fasp=$(col_of fastq_aspera)
@@ -66,7 +65,7 @@ source scripts/retry_with_backoff.sh
 tail -n +2 "$tsv" | while read -r line; do
     run=$(printf '%s' "$line" | cut -f "$c_run")
     fq1=$(printf '%s' "$line" | cut -f "$c_fq1")
-    fasp=$(printf '%s' "$line" | cut -f "$c_fasp")
+    fasp=$(field_of "$line" "$c_fasp")
     if [ "$fallback" = "true" ] && { [ -n "$fq1" ] || [ -n "$fasp" ]; }; then
         # This run has download links: it is handled by the ftp branch
         continue
@@ -77,7 +76,10 @@ tail -n +2 "$tsv" | while read -r line; do
     fi
     (
         cd "$sra_dir"
-        # Upstream 1.13.0 SRATOOLS_PREFETCH script block echoes the effective
+        # Create the shared NCBI settings lazily: a fully linked ftp/aspera
+        # cohort must not publish ngs/custom when no run reaches sra-tools.
+        ncbi_settings "$custom_dir"
+        # Upstream 2.0.0 SRATOOLS_PREFETCH script block echoes the effective
         # retry policy (args2) and the final prefetch arguments.
         echo "5 1 100"
         echo "$cert_args"
@@ -90,9 +92,8 @@ tail -n +2 "$tsv" | while read -r line; do
             exit "$prefetch_status"
         fi
         # check file integrity using vdb-validate or (when archive contains
-        # no checksums) md5sum (upstream 1.13.0 retry_with_backoff.sh; the
-        # 1.12.0 .sralite branch is gone — sra-tools 3.2.1 prefetch writes a
-        # per-run directory)
+        # no checksums) md5sum (upstream retry_with_backoff.sh; sra-tools
+        # 3.2.1 prefetch writes a per-run directory)
         vdb-validate "$run" > vdb-validate_result.txt 2>&1 || exit 1
         if grep -q "checksums missing" vdb-validate_result.txt; then
             VALID_MD5SUMS=$(curl --silent --fail --location --retry 3 --retry-delay 60 "https://locate.ncbi.nlm.nih.gov/sdl/2/retrieve?filetype=run&acc=$run")

@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
-# Acceptance test for oxo-flow-fetchngs port.
+# Acceptance test for the oxo-flow-fetchngs port.
 # Usage: ./test/run.sh            (uses ./main.oxoflow)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OXO=${OXO:-oxo-flow}
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
 
 echo "==> validate"
 "$OXO" validate main.oxoflow
@@ -11,21 +14,122 @@ echo "==> validate"
 echo "==> lint (warnings are acceptable, errors are not)"
 "$OXO" lint main.oxoflow
 
+echo "==> helper scripts: offline tests and syntax checks"
+python3 -m unittest discover -s test -p 'test_*.py'
+python3 -I scripts/sra_ids_to_runinfo.py --self-test
+python3 -I scripts/sra_ncbi_lookup.py --self-test
+for script in scripts/*.sh; do
+    bash -n "$script"
+done
+
+echo "==> workflow/metadata consistency"
+python3 - <<'PY'
+import json
+import re
+import sys
+
+main = open("main.oxoflow", encoding="utf-8").read()
+metadata = json.load(open("metadata.json", encoding="utf-8"))
+version = re.search(r'^version = "([^"]+)"', main, re.MULTILINE).group(1)
+assert version == metadata["source"]["tag"], (version, metadata["source"]["tag"])
+assert re.search(r"^sha = \"([0-9a-f]{40})\"", main, re.MULTILINE) is None
+rules = re.findall(r'^name = "([^"]+)"', main, re.MULTILINE)
+# [workflow] name and [[sample_groups]] names come first; rule names follow.
+rule_names = [name for name in rules if name not in ("fetchngs", "sra", "pride")]
+assert len(rule_names) == metadata["rule_count"], (len(rule_names), metadata["rule_count"])
+missing = [name for name in metadata["scope"] if name not in rule_names]
+assert not missing, f"metadata scope names not in main.oxoflow: {missing}"
+assert not re.search(r"^skip_fastq_download\s*=", main, re.MULTILINE), "deprecated skip_fastq_download key present"
+assert metadata["source"]["sha"] == "a41a9e370a3731188c713ac1a374ea10084f2491"
+PY
+
 echo "==> dry-run with default config"
-# Engine headline wording changed in oxo-flow 0.20.1 (Traitome/oxo-flow#432):
-# the old "DAG: (dry-run) N rules would execute" became
-# "Plan: would run: N | skip: M | completed: K". Accept either so CI passes
-# with both the latest release and older pins.
-"$OXO" dry-run main.oxoflow --samples first:1 > /tmp/oxo-dryrun-$$.txt 2>&1
-grep -qE "would (execute|run)" /tmp/oxo-dryrun-$$.txt
+"$OXO" dry-run main.oxoflow > "$tmpdir/dry-default.txt" 2>&1
+grep -qE "would (execute|run)" "$tmpdir/dry-default.txt"
+grep -q "pride_files_metadata_pride_PXD000001" "$tmpdir/dry-default.txt"
+grep -q "sra_fastq_ftp_sra_SRR9984183" "$tmpdir/dry-default.txt"
+grep -q "results/ngs/fastq" "$tmpdir/dry-default.txt"
+grep -q "results/ngs/samplesheet/samplesheet.csv" "$tmpdir/dry-default.txt"
+grep -q ".fetchngs/sra_ids.txt" "$tmpdir/dry-default.txt"
+grep -q ".fetchngs/pride_ids.txt" "$tmpdir/dry-default.txt"
+# upstream 2.0.0 routes link-less runs to sra-tools under every method: the
+# per-run fallback is on by default
+grep -q "sra_prefetch_fallback_sra_SRR9984183" "$tmpdir/dry-default.txt"
+grep -q "sra_fastq_sratools_fallback_sra_SRR9984183" "$tmpdir/dry-default.txt"
+# overlapping accessions are collapsed by the ownership rules
+grep -q "sra_run_ownership" "$tmpdir/dry-default.txt"
+grep -q "sra_apply_ownership_sra_SRR9984183" "$tmpdir/dry-default.txt"
+
+echo "==> dry-run: PRIDE-only selection"
+"$OXO" dry-run main.oxoflow --samples PXD000001 > "$tmpdir/dry-pride.txt" 2>&1
+grep -q "pride_download_pride_PXD000001" "$tmpdir/dry-pride.txt"
+! grep -q "sra_fastq_ftp_sra_" "$tmpdir/dry-pride.txt"
+
+echo "==> dry-run: --skip_download"
+"$OXO" dry-run main.oxoflow --skip_download true > "$tmpdir/dry-skip.txt" 2>&1
+grep -q "sra_to_samplesheet_sra_SRR9984183" "$tmpdir/dry-skip.txt"
+# upstream still fetches the PRIDE file list with --skip_download
+grep -q "pride_files_metadata_pride_PXD000001" "$tmpdir/dry-skip.txt"
+! grep -q "sra_fastq_ftp_sra_SRR9984183" "$tmpdir/dry-skip.txt"
+! grep -q "pride_download_pride" "$tmpdir/dry-skip.txt"
+
+echo "==> dry-run: --sample_names"
+"$OXO" dry-run main.oxoflow --sample_names test/fixtures/sample_names.csv > "$tmpdir/dry-names.txt" 2>&1
+grep -q "sra_sample_names" "$tmpdir/dry-names.txt"
+grep -q "ngs/metadata/sample_names.tsv" "$tmpdir/dry-names.txt"
+grep -q "ngs/samplesheet/sample_names_report.tsv" "$tmpdir/dry-names.txt"
+"$OXO" dry-run main.oxoflow --skip_download true --sample_names test/fixtures/sample_names.csv > "$tmpdir/dry-names-skip.txt" 2>&1
+grep -q "sra_sample_names" "$tmpdir/dry-names-skip.txt"
+
+echo "==> dry-run: nf-core samplesheet targets and download methods"
+for pipeline in mag detaxizer viralmetagenome; do
+    "$OXO" dry-run main.oxoflow --nf_core_pipeline "$pipeline" > "$tmpdir/dry-$pipeline.txt" 2>&1
+    grep -q "sra_to_samplesheet_sra_SRR9984183" "$tmpdir/dry-$pipeline.txt"
+done
+"$OXO" dry-run main.oxoflow --download_method sratools > "$tmpdir/dry-sratools.txt" 2>&1
+grep -q "sra_prefetch_sra_SRR9984183" "$tmpdir/dry-sratools.txt"
+"$OXO" dry-run main.oxoflow --download_method aspera > "$tmpdir/dry-aspera.txt" 2>&1
+grep -q "sra_fastq_aspera_sra_SRR9984183" "$tmpdir/dry-aspera.txt"
+"$OXO" dry-run main.oxoflow --download_method fastq-dl extra_fastqdl_args='--protocol https' > "$tmpdir/dry-fastqdl.txt" 2>&1
+grep -q "sra_fastq_fastqdl_sra_SRR9984183" "$tmpdir/dry-fastqdl.txt"
+grep -q -- "--protocol https" "$tmpdir/dry-fastqdl.txt"
+"$OXO" dry-run main.oxoflow --sra_tools_fallback true > "$tmpdir/dry-fallback.txt" 2>&1
+grep -q "sra_prefetch_fallback_sra_SRR9984183" "$tmpdir/dry-fallback.txt"
+"$OXO" dry-run main.oxoflow --sra_tools_fallback false > "$tmpdir/dry-nofallback.txt" 2>&1
+! grep -q "sra_prefetch_fallback_sra_SRR9984183" "$tmpdir/dry-nofallback.txt"
+
+echo "==> invalid options fail fast (aws excluded, unknown pipeline/category)"
+if "$OXO" dry-run main.oxoflow --download_method aws > "$tmpdir/aws.txt" 2>&1; then
+    echo "download_method aws must be rejected (not ported)"
+    exit 1
+fi
+grep -q "invalid value 'aws'" "$tmpdir/aws.txt"
+if "$OXO" dry-run main.oxoflow --nf_core_pipeline not_a_pipeline > "$tmpdir/pipeline.txt" 2>&1; then
+    echo "unknown nf_core_pipeline must be rejected"
+    exit 1
+fi
+grep -q "invalid value" "$tmpdir/pipeline.txt"
+if "$OXO" dry-run main.oxoflow --proteomics_file_categories NOPE > "$tmpdir/categories.txt" 2>&1; then
+    echo "unknown proteomics category must be rejected at the config boundary"
+    exit 1
+fi
+grep -q "invalid value 'NOPE'" "$tmpdir/categories.txt"
+python3 scripts/pride_files_to_download.py test/fixtures/pride_files.json NOPE > "$tmpdir/pride.txt" 2>&1 && {
+    echo "unknown proteomics category must be rejected"
+    exit 1
+} || true
+grep -q "Invalid option for '--proteomics_file_categories'" "$tmpdir/pride.txt"
 
 echo "==> debug: expanded commands contain no literal {wildcards}"
-"$OXO" debug main.oxoflow | grep -q '{sample}' && { echo "unexpanded wildcards in debug output"; exit 1; } || true
+"$OXO" debug main.oxoflow > "$tmpdir/debug.txt" 2>&1
+if grep -qE '\{(sample|group|config)' "$tmpdir/debug.txt"; then
+    echo "unexpanded wildcards in debug output"
+    exit 1
+fi
 
 echo "==> completion hooks (PIPELINE_COMPLETION port): empty config = no-op, exit 0"
-# 7-arg contract (1.13.0): <status> <email> <email_on_fail> <succeeded>
-# <failed> <skipped> <out_dir> — the 1.12.0 hook_url slot was removed with
-# the upstream webhook feature.
+# 7-arg contract: <status> <email> <email_on_fail> <succeeded> <failed>
+# <skipped> <out_dir>
 bash scripts/pipeline_completion.sh completed "" "" 1 0 0 results
 
 echo "PASS"

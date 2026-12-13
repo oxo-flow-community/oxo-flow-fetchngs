@@ -1,25 +1,23 @@
-# oxo-flow port of nf-core/fetchngs 1.13.0
-# (https://github.com/nf-core/fetchngs, commit 955c892d80927cee633765e6e390f9cc6b7235c9)
+# oxo-flow port of nf-core/fetchngs 2.0.0
+# (https://github.com/nf-core/fetchngs, commit a41a9e370a3731188c713ac1a374ea10084f2491)
 #
 # Default-parameters main execution path: samplesheet check -> ENA metadata
 # fetch -> FastQ download (FTP, download_method = 'ftp') -> auto-created
-# samplesheet + id mappings + MultiQC mappings config.
+# samplesheet + id mappings + MultiQC mappings config, all sequencing outputs
+# under ngs/ (upstream 2.0.0 layout).
 #
 # The alternative download branches are ported as when-gated rules, all off
 # by default (download_method = 'ftp', matching upstream):
 #   - 'sratools'  -> sra_prefetch + sra_fastq_sratools (prefetch/fasterq-dump
 #                    with sra-tools 3.2.1 — per-run prefetch directories +
 #                    vdb-validate/md5 integrity — and fasterq-dump 3.2.1 with
-#                    the 1.13.0 --outfile <id>.fastq + "exclude third file"
+#                    the `--outfile <prefix>.fastq` + "exclude third file"
 #                    handling, pigz 2.8)
-#   - 'aspera'    -> sra_fastq_aspera (Aspera CLI 4.20.0, ENA fasp links; the
-#                    ascp client is downloaded at runtime via
-#                    `ascli conf ascp install` and the RSA bypass key is the
-#                    upstream asset assets/aspera_bypass_rsa.pem)
+#   - 'aspera'    -> sra_fastq_aspera (Aspera CLI 4.28.0, ENA fasp links; the
+#                    ascp client and its RSA bypass key are installed at
+#                    runtime by `ascli conf ascp install`)
 #   - 'fastq-dl'  -> sra_fastq_fastqdl (fastq-dl 4.0.1 via ENA's own mirrors;
-#                    upstream also triages runs without download links to
-#                    prefetch/fasterq-dump for this method — the sra-tools
-#                    fallback rules carry that triage)
+#                    `extra_fastqdl_args` passes extra tool flags)
 #   - per-run fallback (upstream `branch` triage, gated on
 #     sra_tools_fallback = true): with download_method = 'ftp', runs without
 #     FTP/fasp links go to prefetch/fasterq-dump -> sra_prefetch_fallback +
@@ -27,73 +25,85 @@
 #     without a fasp link go to the FTP branch when they have an FTP link
 #     (sra_fastq_ftp_aspera_fallback) and to prefetch/fasterq-dump
 #     otherwise (the same fallback rules — their when-gates cover both
-#     methods)
+#     methods); with 'fastq-dl' the triage runs unconditionally
 #   - dbGaP (--dbgap_key) -> sra_prefetch_dbgap + sra_fastq_sratools_dbgap,
 #     gated on dbgap_key being set; the certificate is passed through
-#     verbatim (--ngc/--perm), the port itself needs no credentials; like
-#     upstream, a configured certificate is also honoured on the per-run
-#     triage branches (upstream passes params.dbgap_key to the sratools
-#     subworkflow for every download method)
+#     verbatim (--ngc/--perm), the port itself needs no credentials
+#   - PRIDE (PXD*) -> pride_files_metadata + pride_download, routed by the
+#     [[sample_groups]] group; outputs under proteomics/
+#   - --sample_names -> sra_sample_names resolves the names, NCBI GEO lookup,
+#     report and run mapping before any download starts
+#
+# `--download_method aws` is NOT ported: it stages per-run `s3://` objects
+# with Nextflow's S3 filesystem and falls back per run when the object is
+# missing; oxo-flow rules would need a pinned sra-tools+aws-cli image and a
+# per-run S3 existence manifest. The exclusion is documented in README.md and
+# metadata.json instead of silently dropping it.
+#
 # The nf-core boilerplate (versions.yml collection) stays excluded — see the
-# fidelity table in README.md. PIPELINE_COMPLETION (completion email, failure
-# email) is ported onto the workflow-level terminal hooks below (engine >=
-# 0.17.0; unknown [workflow] keys on older engines are ignored, so the
-# released-engine default plan is unchanged). Upstream 1.13.0 dropped the
-# hook_url / imNotification webhook feature, so this port has no webhook
-# branch either.
-# The hooks are best-effort and no-op by default: they fire only when
-# [config] email / email_on_fail are set (see below).
+# fidelity table in README.md. PIPELINE_COMPLETION is ported onto the
+# workflow-level terminal hooks below (engine >= 0.17.0; unknown [workflow]
+# keys on older engines are ignored). The hooks are best-effort and no-op by
+# default: they fire only when [config] email / email_on_fail are set.
 
 [workflow]
 name = "fetchngs"
-version = "1.13.0"
-description = "Fetch metadata and raw FastQ files from public databases (SRA/ENA/DDBJ/GEO) - oxo-flow port of nf-core/fetchngs"
+version = "2.0.0"
+description = "Fetch metadata and raw sequencing data from public databases (SRA/ENA/DDBJ/GEO/PRIDE) - oxo-flow port of nf-core/fetchngs"
 author = "oxo-flow-community"
-# nf-core PIPELINE_COMPLETION (workflow.onComplete / workflow.onError, 1.13.0)
+# nf-core PIPELINE_COMPLETION (workflow.onComplete / workflow.onError)
 # -> engine terminal hooks: on_complete fires once after a run with no failed
 # rules, on_error after a run with at least one failure (including
 # --keep-going runs). Both render {config.*} and the {succeeded}/{failed}/
 # {skipped} counters, run in the workflow root with the workflow shell_prelude,
 # and never change the run status (best-effort). scripts/pipeline_completion.sh
 # does the guarded sendmail/mail work, echoes the upstream onError
-# troubleshooting note on failed runs, and always exits 0. Upstream 1.13.0
-# removed the hook_url / imNotification webhook branch together with this port.
+# troubleshooting note on failed runs, and always exits 0.
 on_complete = 'bash scripts/pipeline_completion.sh completed "{config.email}" "{config.email_on_fail}" {succeeded} {failed} {skipped} {config.out_dir}'
 on_error = 'bash scripts/pipeline_completion.sh failed "{config.email}" "{config.email_on_fail}" {succeeded} {failed} {skipped} {config.out_dir}'
 
 [config]
-# File containing SRA/ENA/GEO/DDBJ identifiers, one per line (upstream --input).
-# Keep in sync with the [[sample_groups]] list below: check_ids validates this
-# file, the sample source drives the per-id expansion. Add extra ids to the
-# [[sample_groups]] list below (and keep this file in sync).
+# File containing SRA/ENA/GEO/DDBJ/PRIDE identifiers, one per line (upstream
+# --input). Keep in sync with the [[sample_groups]] sources below: check_ids
+# validates this file, the sample sources drive the per-id expansion.
 input = "test/fixtures/ids.txt"
 out_dir = "results"
 # Comma-separated ENA metadata fields; empty = upstream default field list.
+# Must include run_accession (checked by sra_ids_to_runinfo.py, as upstream).
 ena_metadata_fields = ""
 # Download method, one of 'ftp' (upstream default), 'sratools', 'aspera' or
-# 'fastq-dl' (upstream 1.13.0: fastq-dl queries ENA directly and downloads
-# from ENA's own mirrors, bypassing NCBI/SRA endpoints).
+# 'fastq-dl'. Upstream 2.0.0 also accepts 'aws' (SRA mirror on AWS); that
+# branch is not ported — see the README exclusion note.
 # Each method gates its own branch of download rules; the default 'ftp'
 # plan is unchanged when the other branches are off.
-download_method = "ftp"
-skip_fastq_download = false
-# Per-run fallback (upstream SRA workflow `branch`), off by default so the
-# default 'ftp' plan stays byte-identical; enable to match upstream's
-# per-run triage for both methods:
-#   - download_method = 'ftp': runs whose ENA metadata has NEITHER an FTP
-#     link (fastq_1) NOR a fasp link (fastq_aspera) are routed to prefetch
-#     + fasterq-dump at runtime (sra_prefetch_fallback +
-#     sra_fastq_sratools_fallback);
-#   - download_method = 'aspera': runs without a fasp link are routed to
-#     the FTP branch when they have an FTP link (fastq_1,
-#     sra_fastq_ftp_aspera_fallback) and to prefetch + fasterq-dump
-#     otherwise (the same fallback rules).
-# Without it, such runs are skipped with a warning. With
-# download_method = 'fastq-dl' the triage runs UNCONDITIONALLY (upstream
-# 1.13.0 routes runs without download links to the sratools subworkflow for
-# every method): the same two fallback rules carry it regardless of this
-# toggle.
-sra_tools_fallback = false
+download_method = { default = "ftp", choices = ["ftp", "sratools", "aspera", "fastq-dl"] }
+# Additional arguments passed to fastq-dl when download_method = 'fastq-dl',
+# e.g. '--protocol https' (upstream --extra_fastqdl_args). Empty by default.
+extra_fastqdl_args = ""
+# Upstream 2.0.0 renamed --skip_fastq_download to --skip_download: only fetch
+# metadata (and PRIDE file lists) and write the samplesheet/report, download
+# no FastQ or PRIDE files. Upstream keeps the old name only as a hidden
+# deprecated parameter that accepts false; this port does not declare it.
+skip_download = false
+# CSV/TSV with columns accession, name and optional sample, used to name the
+# downloaded FastQ files and the samplesheet samples (upstream --sample_names).
+# Not available with download_method = 'fastq-dl'. Empty = default names
+# (<experiment>_<run>). See README.md for the template rules.
+sample_names = ""
+# Per-run fallback (upstream SRA workflow `branch`), ON by default to match
+# nf-core/fetchngs 2.0.0, which routes a run with NEITHER an FTP link
+# (fastq_1) NOR a fasp link (fastq_aspera) to sra-tools under every download
+# method:
+#   - download_method = 'ftp': link-less runs -> prefetch + fasterq-dump
+#     (sra_prefetch_fallback + sra_fastq_sratools_fallback);
+#   - download_method = 'aspera': link-less runs -> prefetch + fasterq-dump;
+#     runs with an FTP link but no fasp link -> the FTP fallback
+#     (sra_fastq_ftp_aspera_fallback);
+#   - download_method = 'fastq-dl': link-less runs -> prefetch +
+#     fasterq-dump (unconditional, like the other methods).
+# Set false to opt out: such runs are then skipped with a warning (a
+# documented deviation from upstream).
+sra_tools_fallback = true
 # dbGaP authorized-access certificate for the sratools branch (upstream
 # --dbgap_key): path to a .ngc or .jwt file. Empty = public data only — the
 # public sratools branch works without it; when set, the certificate is
@@ -101,10 +111,11 @@ sra_tools_fallback = false
 # Declared sensitive so the value is env-routed and never lands in plaintext
 # in command records, logs, or the checkpoint (lint W032).
 dbgap_key = { default = "", sensitive = true }
-# nf-core pipeline to tailor the samplesheet for (upstream 1.13.0 schema
-# enum: ampliseq / atacseq / mag / metatdenovo / rnaseq / sarek / taxprofiler /
-# viralrecon; metatdenovo and viralrecon add no extra columns); empty = none.
-nf_core_pipeline = ""
+# nf-core pipeline to tailor the samplesheet for (upstream 2.0.0 schema
+# enum: ampliseq / atacseq / detaxizer / mag / metatdenovo / rnaseq / sarek /
+# taxprofiler / viralmetagenome / viralrecon; metatdenovo and viralrecon add
+# no extra columns); empty = none.
+nf_core_pipeline = { default = "", choices = ["", "ampliseq", "atacseq", "detaxizer", "mag", "metatdenovo", "rnaseq", "sarek", "taxprofiler", "viralmetagenome", "viralrecon"] }
 nf_core_rnaseq_strandedness = "auto"
 sample_mapping_fields = "experiment_accession,run_accession,sample_accession,experiment_alias,run_alias,sample_alias,experiment_title,sample_title,sample_description"
 # Completion notifications (upstream PIPELINE_COMPLETION, --email /
@@ -112,35 +123,172 @@ sample_mapping_fields = "experiment_accession,run_accession,sample_accession,exp
 #   - email          address the completion summary is mailed to (sendmail/mail
 #                    on the host) after a run without failed rules
 #   - email_on_fail  address mailed after a failed run; falls back to `email`
-#                    when empty (nf-core sends the failure mail to email_on_fail,
-#                    or to email when only that is set)
-# Upstream 1.13.0 removed --hook_url / imNotification (the webhook JSON-card
-# path and its assets/adaptivecard.json + assets/slackreport.json payloads
-# were dropped), so there is no webhook branch here either; the upstream
-# workflow.onError troubleshooting note is echoed by the hook script.
+#                    when empty
 # These drive the [workflow] on_complete / on_error hooks above (engine >=
 # 0.17.0). With both empty (the default) both hooks are no-ops, matching
 # upstream's null params; older engines ignore the [workflow] keys entirely.
-# sraCurateSamplesheetWarn (the upstream end-of-run "double-check the
-# samplesheet" log note) has no hook: the auto-created samplesheet curation
-# caveat is documented in README.md instead.
 email = ""
 email_on_fail = ""
-
-# One sample source for the default path (playbook §2.4): the database ids.
+# PRIDE file categories to download (upstream --proteomics_file_categories).
+# The engine validates the comma-separated list at the config boundary (also
+# in dry-run): categories must be unique and in canonical order
+# RAW,PEAK,SEARCH,RESULT,SPECTRUM_LIBRARY,OTHER,FASTA. SDRF files describing
+# the experimental design are always downloaded.
+[config.proteomics_file_categories]
+default = "RAW"
+choices = [
+  "RAW",
+  "PEAK",
+  "SEARCH",
+  "RESULT",
+  "SPECTRUM_LIBRARY",
+  "OTHER",
+  "FASTA",
+  "RAW,PEAK",
+  "RAW,SEARCH",
+  "RAW,RESULT",
+  "RAW,SPECTRUM_LIBRARY",
+  "RAW,OTHER",
+  "RAW,FASTA",
+  "PEAK,SEARCH",
+  "PEAK,RESULT",
+  "PEAK,SPECTRUM_LIBRARY",
+  "PEAK,OTHER",
+  "PEAK,FASTA",
+  "SEARCH,RESULT",
+  "SEARCH,SPECTRUM_LIBRARY",
+  "SEARCH,OTHER",
+  "SEARCH,FASTA",
+  "RESULT,SPECTRUM_LIBRARY",
+  "RESULT,OTHER",
+  "RESULT,FASTA",
+  "SPECTRUM_LIBRARY,OTHER",
+  "SPECTRUM_LIBRARY,FASTA",
+  "OTHER,FASTA",
+  "RAW,PEAK,SEARCH",
+  "RAW,PEAK,RESULT",
+  "RAW,PEAK,SPECTRUM_LIBRARY",
+  "RAW,PEAK,OTHER",
+  "RAW,PEAK,FASTA",
+  "RAW,SEARCH,RESULT",
+  "RAW,SEARCH,SPECTRUM_LIBRARY",
+  "RAW,SEARCH,OTHER",
+  "RAW,SEARCH,FASTA",
+  "RAW,RESULT,SPECTRUM_LIBRARY",
+  "RAW,RESULT,OTHER",
+  "RAW,RESULT,FASTA",
+  "RAW,SPECTRUM_LIBRARY,OTHER",
+  "RAW,SPECTRUM_LIBRARY,FASTA",
+  "RAW,OTHER,FASTA",
+  "PEAK,SEARCH,RESULT",
+  "PEAK,SEARCH,SPECTRUM_LIBRARY",
+  "PEAK,SEARCH,OTHER",
+  "PEAK,SEARCH,FASTA",
+  "PEAK,RESULT,SPECTRUM_LIBRARY",
+  "PEAK,RESULT,OTHER",
+  "PEAK,RESULT,FASTA",
+  "PEAK,SPECTRUM_LIBRARY,OTHER",
+  "PEAK,SPECTRUM_LIBRARY,FASTA",
+  "PEAK,OTHER,FASTA",
+  "SEARCH,RESULT,SPECTRUM_LIBRARY",
+  "SEARCH,RESULT,OTHER",
+  "SEARCH,RESULT,FASTA",
+  "SEARCH,SPECTRUM_LIBRARY,OTHER",
+  "SEARCH,SPECTRUM_LIBRARY,FASTA",
+  "SEARCH,OTHER,FASTA",
+  "RESULT,SPECTRUM_LIBRARY,OTHER",
+  "RESULT,SPECTRUM_LIBRARY,FASTA",
+  "RESULT,OTHER,FASTA",
+  "SPECTRUM_LIBRARY,OTHER,FASTA",
+  "RAW,PEAK,SEARCH,RESULT",
+  "RAW,PEAK,SEARCH,SPECTRUM_LIBRARY",
+  "RAW,PEAK,SEARCH,OTHER",
+  "RAW,PEAK,SEARCH,FASTA",
+  "RAW,PEAK,RESULT,SPECTRUM_LIBRARY",
+  "RAW,PEAK,RESULT,OTHER",
+  "RAW,PEAK,RESULT,FASTA",
+  "RAW,PEAK,SPECTRUM_LIBRARY,OTHER",
+  "RAW,PEAK,SPECTRUM_LIBRARY,FASTA",
+  "RAW,PEAK,OTHER,FASTA",
+  "RAW,SEARCH,RESULT,SPECTRUM_LIBRARY",
+  "RAW,SEARCH,RESULT,OTHER",
+  "RAW,SEARCH,RESULT,FASTA",
+  "RAW,SEARCH,SPECTRUM_LIBRARY,OTHER",
+  "RAW,SEARCH,SPECTRUM_LIBRARY,FASTA",
+  "RAW,SEARCH,OTHER,FASTA",
+  "RAW,RESULT,SPECTRUM_LIBRARY,OTHER",
+  "RAW,RESULT,SPECTRUM_LIBRARY,FASTA",
+  "RAW,RESULT,OTHER,FASTA",
+  "RAW,SPECTRUM_LIBRARY,OTHER,FASTA",
+  "PEAK,SEARCH,RESULT,SPECTRUM_LIBRARY",
+  "PEAK,SEARCH,RESULT,OTHER",
+  "PEAK,SEARCH,RESULT,FASTA",
+  "PEAK,SEARCH,SPECTRUM_LIBRARY,OTHER",
+  "PEAK,SEARCH,SPECTRUM_LIBRARY,FASTA",
+  "PEAK,SEARCH,OTHER,FASTA",
+  "PEAK,RESULT,SPECTRUM_LIBRARY,OTHER",
+  "PEAK,RESULT,SPECTRUM_LIBRARY,FASTA",
+  "PEAK,RESULT,OTHER,FASTA",
+  "PEAK,SPECTRUM_LIBRARY,OTHER,FASTA",
+  "SEARCH,RESULT,SPECTRUM_LIBRARY,OTHER",
+  "SEARCH,RESULT,SPECTRUM_LIBRARY,FASTA",
+  "SEARCH,RESULT,OTHER,FASTA",
+  "SEARCH,SPECTRUM_LIBRARY,OTHER,FASTA",
+  "RESULT,SPECTRUM_LIBRARY,OTHER,FASTA",
+  "RAW,PEAK,SEARCH,RESULT,SPECTRUM_LIBRARY",
+  "RAW,PEAK,SEARCH,RESULT,OTHER",
+  "RAW,PEAK,SEARCH,RESULT,FASTA",
+  "RAW,PEAK,SEARCH,SPECTRUM_LIBRARY,OTHER",
+  "RAW,PEAK,SEARCH,SPECTRUM_LIBRARY,FASTA",
+  "RAW,PEAK,SEARCH,OTHER,FASTA",
+  "RAW,PEAK,RESULT,SPECTRUM_LIBRARY,OTHER",
+  "RAW,PEAK,RESULT,SPECTRUM_LIBRARY,FASTA",
+  "RAW,PEAK,RESULT,OTHER,FASTA",
+  "RAW,PEAK,SPECTRUM_LIBRARY,OTHER,FASTA",
+  "RAW,SEARCH,RESULT,SPECTRUM_LIBRARY,OTHER",
+  "RAW,SEARCH,RESULT,SPECTRUM_LIBRARY,FASTA",
+  "RAW,SEARCH,RESULT,OTHER,FASTA",
+  "RAW,SEARCH,SPECTRUM_LIBRARY,OTHER,FASTA",
+  "RAW,RESULT,SPECTRUM_LIBRARY,OTHER,FASTA",
+  "PEAK,SEARCH,RESULT,SPECTRUM_LIBRARY,OTHER",
+  "PEAK,SEARCH,RESULT,SPECTRUM_LIBRARY,FASTA",
+  "PEAK,SEARCH,RESULT,OTHER,FASTA",
+  "PEAK,SEARCH,SPECTRUM_LIBRARY,OTHER,FASTA",
+  "PEAK,RESULT,SPECTRUM_LIBRARY,OTHER,FASTA",
+  "SEARCH,RESULT,SPECTRUM_LIBRARY,OTHER,FASTA",
+  "RAW,PEAK,SEARCH,RESULT,SPECTRUM_LIBRARY,OTHER",
+  "RAW,PEAK,SEARCH,RESULT,SPECTRUM_LIBRARY,FASTA",
+  "RAW,PEAK,SEARCH,RESULT,OTHER,FASTA",
+  "RAW,PEAK,SEARCH,SPECTRUM_LIBRARY,OTHER,FASTA",
+  "RAW,PEAK,RESULT,SPECTRUM_LIBRARY,OTHER,FASTA",
+  "RAW,SEARCH,RESULT,SPECTRUM_LIBRARY,OTHER,FASTA",
+  "PEAK,SEARCH,RESULT,SPECTRUM_LIBRARY,OTHER,FASTA",
+  "RAW,PEAK,SEARCH,RESULT,SPECTRUM_LIBRARY,OTHER,FASTA"
+]
+# Database ids, routed by source (upstream assets/schema_input.json):
+# SRA / ENA / DDBJ / GEO ids run the sequencing path, PXD ids the PRIDE path.
+# Keep in sync with [config] input and test/fixtures/ids.txt.
 [[sample_groups]]
-name = "ids"
+name = "sra"
 samples = ["SRR9984183", "DRR028935", "ERR1160846"]
 
+[[sample_groups]]
+name = "pride"
+samples = ["PXD000001"]
+
 # ---------------------------------------------------------------------------
-# Samplesheet / input check (upstream PIPELINE_INITIALISATION: isSraId)
+# Samplesheet / input check (upstream PIPELINE_INITIALISATION: input schema)
 # ---------------------------------------------------------------------------
 [[rules]]
 name = "check_ids"
-description = "Validate the input ids file against the SRA/ENA/DDBJ/GEO accession regex and deduplicate"
+description = "Validate the input ids file, deduplicate it and split the selected ids by source"
 input = ["{config.input}"]
-output = ["{config.out_dir}/pipeline_info/input_ids.txt"]
-shell = "python scripts/check_ids.py {input} {output[0]}"
+output = [
+    "{config.out_dir}/pipeline_info/input_ids.txt",
+    ".fetchngs/sra_ids.txt",
+    ".fetchngs/pride_ids.txt",
+]
+shell = "python scripts/check_ids.py {input} {output[0]} {output[1]} {output[2]} --selected \"{config.samples_list}\" --ena-metadata-fields \"{config.ena_metadata_fields}\""
 required = true
 target = true
 
@@ -149,7 +297,7 @@ threads = 1
 memory = "1G"
 
 [rules.environment]
-docker = "quay.io/biocontainers/python:3.9--1"
+docker = "quay.io/biocontainers/python:3.13.7"
 
 # ---------------------------------------------------------------------------
 # Metadata fetch (upstream SRA_IDS_TO_RUNINFO)
@@ -158,26 +306,29 @@ docker = "quay.io/biocontainers/python:3.9--1"
 name = "sra_ids_to_runinfo"
 description = "Fetch ENA run metadata for the database id into a tab-delimited runinfo file"
 input = []
-# Upstream gates every downstream step on the validated id list
-# (PIPELINE_INITIALISATION feeds the channel). Declare the ordering
-# explicitly: id validation must complete before any per-id fetch starts.
+# Upstream gates every downstream step on the validated id list. Declare the
+# ordering explicitly: id validation must complete before any per-id fetch.
 depends_on = ["check_ids"]
-output = ["{config.out_dir}/metadata/{sample}.runinfo.tsv"]
+output = ["{config.out_dir}/ngs/metadata/{sample}.runinfo.tsv"]
+when = 'wildcard.group == "sra"'
 shell = """
+set -eu
 # Per-sample temp file: the docker workdir is shared across concurrent
 # rules, and a fixed `id.txt` let parallel id rules clobber each other
 # (live: all three runinfo tsvs held the same id's row).
-echo {sample} > ".id_{sample}.txt"
+id_file=".id_{sample}.txt"
+trap 'rm -f "$id_file"' EXIT
+echo {sample} > "$id_file"
 metadata_args=()
 if [ -n "{config.ena_metadata_fields}" ]; then
-    # Upstream 1.13.0 SRA_IDS_TO_RUNINFO (nf-core/fetchngs PR 381): quote the
-    # list and collapse whitespace around commas so metadata fields with
-    # spaces cannot word-split.
+    # Upstream quotes the list and collapses whitespace around the commas so
+    # metadata fields with spaces cannot word-split.
     fields=$(printf '%s' "{config.ena_metadata_fields}" | sed 's/[[:space:]]*,[[:space:]]*/,/g')
     metadata_args=(--ena_metadata_fields "$fields")
 fi
-python scripts/sra_ids_to_runinfo.py ".id_{sample}.txt" {output[0]} "${metadata_args[@]}"
-rm -f ".id_{sample}.txt"
+# sra_ids_to_runinfo.py retries damaged/empty ENA replies internally and
+# exits 1 when it gives up; `set -e` turns that into a failed rule.
+python scripts/sra_ids_to_runinfo.py "$id_file" {output[0]} "${metadata_args[@]}"
 """
 retries = 2
 
@@ -187,7 +338,9 @@ memory = "6G"
 time_limit = "4h"
 
 [rules.environment]
-docker = "quay.io/biocontainers/python:3.9--1"
+# Upstream 2.0.0 SRA_IDS_TO_RUNINFO: Python 3.13.7 (the 3.9 image's cgi
+# module is gone)
+docker = "quay.io/biocontainers/python:3.13.7"
 
 # ---------------------------------------------------------------------------
 # Parse run info, create file with FTP links (upstream SRA_RUNINFO_TO_FTP)
@@ -195,8 +348,9 @@ docker = "quay.io/biocontainers/python:3.9--1"
 [[rules]]
 name = "sra_runinfo_to_ftp"
 description = "Parse the runinfo file into per-run rows with FTP download links and md5 sums"
-input = ["{config.out_dir}/metadata/{sample}.runinfo.tsv"]
-output = ["{config.out_dir}/metadata/{sample}.runinfo_ftp.tsv"]
+input = ["{config.out_dir}/ngs/metadata/{sample}.runinfo.tsv"]
+output = ["{config.out_dir}/ngs/metadata/{sample}.runinfo_ftp.tsv"]
+when = 'wildcard.group == "sra"'
 shell = "python scripts/sra_runinfo_to_ftp.py {input} {output[0]}"
 
 [rules.resources]
@@ -208,12 +362,107 @@ time_limit = "4h"
 docker = "quay.io/biocontainers/python:3.9--1"
 
 # ---------------------------------------------------------------------------
+# Run ownership / duplicate collapsing (upstream `.unique()` on the resolved
+# run-metadata channel, nf-core/fetchngs 2.0.0)
+#
+# Overlapping input ids (an experiment plus one of its runs, or overlapping
+# study/experiment ids) resolve to the same ENA run rows. Upstream keeps one
+# copy per run; the port assigns each run_accession to the FIRST selected id
+# that resolves it and filters every per-id runinfo table to its owned rows.
+# Downstream downloads and samplesheets therefore see each run exactly once.
+# ---------------------------------------------------------------------------
+[[rules]]
+name = "sra_run_ownership"
+description = "Assign every resolved run to the first selected id that resolves it (upstream .unique())"
+input = [".fetchngs/sra_ids.txt"]
+depends_on = ["sra_runinfo_to_ftp"]
+output = [".fetchngs/run_owner.tsv"]
+when = 'wc_lines(".fetchngs/sra_ids.txt") > 0'
+shell = "python scripts/run_ownership.py \"{input}\" \"{config.out_dir}/ngs/metadata\" \"{output[0]}\""
+retries = 1
+localrule = true
+
+[rules.resources]
+threads = 1
+memory = "100M"
+
+[rules.environment]
+docker = "quay.io/biocontainers/python:3.9--1"
+
+[[rules]]
+name = "sra_apply_ownership"
+description = "Keep only the runinfo rows owned by this input id (dedup overlapping accessions)"
+input = [
+    "{config.out_dir}/ngs/metadata/{sample}.runinfo_ftp.tsv",
+    ".fetchngs/run_owner.tsv",
+]
+output = ["{config.out_dir}/ngs/metadata/{sample}.runinfo_owned.tsv"]
+when = 'wildcard.group == "sra"'
+shell = "python scripts/apply_ownership.py \"{input[0]}\" \"{sample}\" \"{input[1]}\" \"{output[0]}\""
+retries = 1
+localrule = true
+
+[rules.resources]
+threads = 1
+memory = "100M"
+
+[rules.environment]
+docker = "quay.io/biocontainers/python:3.9--1"
+
+# ---------------------------------------------------------------------------
+# --sample_names: names, NCBI GEO lookup and report (upstream
+# SRA_NCBI_LOOKUP + the resolveSampleNames/sampleNamesNeedNcbi functions of
+# SRA_FETCH_FASTQ; upstream validates the file in PIPELINE_INITIALISATION)
+#
+# Runs once, after every SRA metadata table is available (upstream: downloads
+# start once the metadata of all ids has been fetched). Writes
+# ngs/samplesheet/sample_names_report.tsv and the run mapping
+# ngs/metadata/sample_names.tsv that the download/samplesheet rules read.
+# Naming problems fail this rule, so no FastQ file is downloaded.
+# ---------------------------------------------------------------------------
+[[rules]]
+name = "sra_sample_names"
+description = "Resolve --sample_names into FastQ prefixes and samplesheet sample labels, with the NCBI GEO lookup and report"
+input = [".fetchngs/sra_ids.txt"]
+depends_on = ["sra_apply_ownership"]
+output = [
+    "{config.out_dir}/ngs/samplesheet/sample_names_report.tsv",
+    "{config.out_dir}/ngs/metadata/sample_names.tsv",
+]
+when = 'config.sample_names != "" && wc_lines(".fetchngs/sra_ids.txt") > 0'
+shell = """
+set -eu
+ids=$(cat "{input}")
+runinfo=()
+for id in $ids; do
+    runinfo+=("{config.out_dir}/ngs/metadata/$id.runinfo_owned.tsv")
+done
+python scripts/sample_names.py \
+    --sample-names "{config.sample_names}" \
+    --out-dir "{config.out_dir}" \
+    --download-method "{config.download_method}" \
+    --ena-metadata-fields "{config.ena_metadata_fields}" \
+    "${runinfo[@]}"
+"""
+retries = 2
+localrule = true
+
+[rules.resources]
+threads = 1
+memory = "6G"
+time_limit = "4h"
+
+[rules.environment]
+docker = "quay.io/biocontainers/python:3.13.7"
+
+# ---------------------------------------------------------------------------
 # FastQ download via FTP (upstream SRA_FASTQ_FTP, download_method = 'ftp')
 #
-# One row per run in the runinfo_ftp.tsv; single-end writes <id>.fastq.gz,
-# paired-end writes <id>_1.fastq.gz + <id>_2.fastq.gz (id = <experiment>_<run>).
-# Each download is validated against the ENA md5 sum. wget flags, ordering and
-# file naming are byte-identical to the upstream process.
+# One row per run in the runinfo_ftp.tsv; single-end writes <prefix>.fastq.gz,
+# paired-end writes <prefix>_1.fastq.gz + <prefix>_2.fastq.gz, where prefix is
+# the --sample_names name when set, else <experiment>_<run>. Each download is
+# validated against the ENA md5 sum. wget flags, ordering and file naming are
+# byte-identical to the upstream process.
 #
 # No outputs are declared on purpose: the produced file set (single- vs
 # paired-end, per-run names) is data-dependent, so it cannot be expressed as
@@ -223,22 +472,25 @@ docker = "quay.io/biocontainers/python:3.9--1"
 [[rules]]
 name = "sra_fastq_ftp"
 description = "Download FastQ files for each run via FTP and verify ENA md5 sums"
-input = ["{config.out_dir}/metadata/{sample}.runinfo_ftp.tsv"]
+input = ["{config.out_dir}/ngs/metadata/{sample}.runinfo_owned.tsv"]
 output = []
-when = '!config.skip_fastq_download && config.download_method == "ftp"'
+depends_on = ["sra_sample_names"]
+when = 'wildcard.group == "sra" && !config.skip_download && config.download_method == "ftp"'
 shell = """
 set -eu
 tsv="{input}"
-fastq_dir="{config.out_dir}/fastq"
+fastq_dir="{config.out_dir}/ngs/fastq"
 md5_dir="$fastq_dir/md5"
+name_map="{config.out_dir}/ngs/metadata/sample_names.tsv"
 mkdir -p "$fastq_dir" "$md5_dir"
+
+source scripts/sample_name_prefix.sh
 
 # Resolve column indices from the header (default ENA metadata fields)
 header=$(head -n 1 "$tsv")
-col_of() {
-    printf '%s\\n' "$header" | tr '\\t' '\\n' | grep -nx "$1" | cut -d: -f1
-}
+source scripts/runinfo_columns.sh
 c_id=$(col_of id)
+c_run=$(col_of run_accession)
 c_fq1=$(col_of fastq_1)
 c_fq2=$(col_of fastq_2)
 c_md51=$(col_of md5_1)
@@ -247,13 +499,15 @@ c_se=$(col_of single_end)
 
 # One row per run: download each FastQ file and verify its md5sum
 tail -n +2 "$tsv" | while read -r line; do
-    run_id=$(printf '%s' "$line" | cut -f "$c_id")
-    fq1=$(printf '%s' "$line" | cut -f "$c_fq1")
-    md51=$(printf '%s' "$line" | cut -f "$c_md51")
+    run_id=$(field_of "$line" "$c_id")
+    run=$(field_of "$line" "$c_run")
+    fq1=$(field_of "$line" "$c_fq1")
+    md51=$(field_of "$line" "$c_md51")
     if [ -z "$fq1" ]; then
         echo "WARNING: no FTP link for ${run_id}; handled by the per-run sra-tools fallback (sra_prefetch_fallback) when sra_tools_fallback = true, skipping here" >&2
         continue
     fi
+    prefix=$(sample_name_prefix "$run" "$run_id" "$name_map")
     # Download only when the file is absent or fails its md5 (idempotent
     # re-runs; live: wget -c appended corrupt proxy data to a complete
     # staged file and the subsequent md5 check failed).
@@ -269,26 +523,27 @@ tail -n +2 "$tsv" | while read -r line; do
         printf '%s  %s\n' "$expected" "$base" > "$md5_dir/${base}.md5"
         (cd "$fastq_dir" && md5sum -c "md5/${base}.md5") || exit 1
     }
-    se=$(printf '%s' "$line" | cut -f "$c_se")
+    se=$(field_of "$line" "$c_se")
     if [ "$se" = "true" ]; then
-        fetch_verified "$fq1" "$fastq_dir/${run_id}.fastq.gz" "$md51"
+        fetch_verified "$fq1" "$fastq_dir/${prefix}.fastq.gz" "$md51"
     else
-        fq2=$(printf '%s' "$line" | cut -f "$c_fq2")
-        md52=$(printf '%s' "$line" | cut -f "$c_md52")
-        fetch_verified "$fq1" "$fastq_dir/${run_id}_1.fastq.gz" "$md51"
-        fetch_verified "$fq2" "$fastq_dir/${run_id}_2.fastq.gz" "$md52"
+        fq2=$(field_of "$line" "$c_fq2")
+        md52=$(field_of "$line" "$c_md52")
+        fetch_verified "$fq1" "$fastq_dir/${prefix}_1.fastq.gz" "$md51"
+        fetch_verified "$fq2" "$fastq_dir/${prefix}_2.fastq.gz" "$md52"
     fi
 done
 """
 retries = 2
 
 [rules.resources]
-threads = 2
-memory = "12G"
+# Upstream 2.0.0: process_single + process_low_memory = 1 CPU / 1 GB
+# (was 2 CPUs / 12 GB in 1.13.0)
+threads = 1
+memory = "1G"
 time_limit = "4h"
 
 [rules.environment]
-# Upstream 1.13.0 moved this process from biocontainers/wget:1.20.1 to the
 # Seqera Wave image bundling gzip 1.14 + wget 1.25.0 (DNS-resolution fix);
 # md5sum comes from the image's coreutils, as before.
 docker = "community.wave.seqera.io/library/gzip_wget:041a8ba200c3fa3f"
@@ -301,44 +556,36 @@ docker = "community.wave.seqera.io/library/gzip_wget:041a8ba200c3fa3f"
 # the explicit `--download_method sratools` mode sends ALL runs here, which
 # is what this when-gated branch implements. The per-run fallback itself is
 # ported as a when-gated branch (sra_prefetch_fallback +
-# sra_fastq_sratools_fallback, off by default via sra_tools_fallback = false
-# so the default plan is unchanged); without it, ftp-method runs without
-# FTP links are skipped with a warning (see sra_fastq_ftp). Prefetch writes a
-# per-run directory results/sra/<id>/<run_accession>/ (upstream 1.13.0:
-# sra-tools 3.2.1 prefetch emits ETL directories, output
-# path("${id}", type: 'dir'), under the publishDir results/sra, enabled:
-# false — the files are intermediates for fasterq-dump only). Integrity is
-# checked with vdb-validate and, when the archive carries no checksums, an
-# md5 comparison against the NCBI locate endpoint (upstream PR 305). The NCBI
-# settings file (fresh GUID, upstream CUSTOM_SRATOOLSNCBISETTINGS) is written
-# per sample because the docker workdir is shared across concurrent rules.
+# sra_fastq_sratools_fallback, on by default via sra_tools_fallback = true
+# to match upstream's per-run triage; set false to opt out, in which case
+# ftp-method runs without FTP links are skipped with a warning (see
+# sra_fastq_ftp).
+# Prefetch writes a per-run directory results/ngs/sra/<id>/<run_accession>/
+# (upstream: sra-tools 3.2.1 prefetch emits ETL directories, output
+# path("${id}", type: 'dir'), under the unpublished work directory). The
+# NCBI settings file is published under ngs/custom, as upstream.
 # ---------------------------------------------------------------------------
 [[rules]]
 name = "sra_prefetch"
 description = "Prefetch SRA records with sra-tools and validate them with vdb-validate"
-input = ["{config.out_dir}/metadata/{sample}.runinfo_ftp.tsv"]
+input = ["{config.out_dir}/ngs/metadata/{sample}.runinfo_owned.tsv"]
 output = []
-# The dbgap variant (sra_prefetch_dbgap) takes over when a certificate is
-# configured; both branches evaluate to skipped in the default config, so
-# the default plan is unchanged.
-when = '!config.skip_fastq_download && config.download_method == "sratools" && config.dbgap_key == ""'
+depends_on = ["sra_sample_names"]
+when = 'wildcard.group == "sra" && !config.skip_download && config.download_method == "sratools" && config.dbgap_key == ""'
 shell = """
 set -eu
 tsv="{input}"
-sra_dir="{config.out_dir}/sra/{sample}"
+sra_dir="{config.out_dir}/ngs/sra/{sample}"
 mkdir -p "$sra_dir"
 
-# Upstream CUSTOM_SRATOOLSNCBISETTINGS: fresh NCBI user settings with a GUID
-# and cloud identity reporting; per-sample file name (shared docker workdir)
-guid=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || date +%s%N)
-printf '/LIBS/GUID = "%s"\\n/libs/cloud/report_instance_identity = "true"\\n' "$guid" > ".ncbi_{sample}.mkfg"
-export NCBI_SETTINGS="$PWD/.ncbi_{sample}.mkfg"
+# Upstream CUSTOM_SRATOOLSNCBISETTINGS: one NCBI user settings file with a
+# GUID and cloud identity reporting, published under ngs/custom.
+source scripts/ncbi_settings.sh
+ncbi_settings "{config.out_dir}/ngs/custom"
 
 # Resolve column indices from the header (default ENA metadata fields)
 header=$(head -n 1 "$tsv")
-col_of() {
-    printf '%s\\n' "$header" | tr '\\t' '\\n' | grep -nx "$1" | cut -d: -f1
-}
+source scripts/runinfo_columns.sh
 c_run=$(col_of run_accession)
 
 # Upstream prefetch retry policy: 5 attempts, 1 s base delay, 100 s max
@@ -348,15 +595,15 @@ source scripts/retry_with_backoff.sh
 # helper manages failed attempts itself, so `set -e` is disabled around the
 # call and the captured status is checked explicitly.
 tail -n +2 "$tsv" | while read -r line; do
-    run=$(printf '%s' "$line" | cut -f "$c_run")
+    run=$(field_of "$line" "$c_run")
     if [ -z "$run" ]; then
         echo "WARNING: row without run_accession skipped" >&2
         continue
     fi
     (
         cd "$sra_dir"
-        # Upstream 1.13.0 SRATOOLS_PREFETCH script block echoes the effective
-        # retry policy (args2) and the final prefetch arguments.
+        # Upstream SRATOOLS_PREFETCH script block echoes the effective retry
+        # policy (args2) and the final prefetch arguments.
         echo "5 1 100"
         echo ""
         set +e
@@ -368,9 +615,8 @@ tail -n +2 "$tsv" | while read -r line; do
             exit "$prefetch_status"
         fi
         # check file integrity using vdb-validate or (when archive contains
-        # no checksums) md5sum (upstream 1.13.0 retry_with_backoff.sh; the
-        # 1.12.0 .sralite branch is gone — sra-tools 3.2.1 prefetch writes a
-        # per-run directory)
+        # no checksums) md5sum (upstream retry_with_backoff.sh; sra-tools
+        # 3.2.1 prefetch writes a per-run directory)
         vdb-validate "$run" > vdb-validate_result.txt 2>&1 || exit 1
         if grep -q "checksums missing" vdb-validate_result.txt; then
             VALID_MD5SUMS=$(curl --silent --fail --location --retry 3 --retry-delay 60 "https://locate.ncbi.nlm.nih.gov/sdl/2/retrieve?filetype=run&acc=$run")
@@ -391,83 +637,95 @@ memory = "2G"
 time_limit = "4h"
 
 [rules.environment]
-# sra-tools 3.2.1 (upstream 1.13.0 pin; the conda env additionally carries
-# curl for the md5 integrity fallback, PR 305)
-docker = "quay.io/biocontainers/sra-tools:3.2.1--h4304569_1"
+# Upstream 2.0.0 SRATOOLS_PREFETCH Wave image: sra-tools 3.2.1 + curl 8.14.1
+docker = "community.wave.seqera.io/library/sra-tools_curl:c1e36977de327cd2"
 
 # ---------------------------------------------------------------------------
 # fasterq-dump + pigz (upstream SRATOOLS_FASTERQDUMP, download_method =
 # 'sratools')
 #
 # Converts the prefetched SRA records (per-run directories written by
-# sra-tools 3.2.1) into compressed FastQ with the upstream 1.13.0 naming:
-# `--outfile <id>.fastq` for both layouts (`--split-files` yields
-# `<id>.fastq_1/_2` for paired runs; id = <experiment>_<run>), the paired
-# "third file" moved aside by the upstream `mv $outfile $prefix || echo 'No
-# third file'` guard — the workaround for the '.'-in-path bug
-# (ncbi/sra-tools#865) — then pigz. Files land in results/fastq/ and the
-# samplesheet references the actual per-branch file names (see
-# sra_to_samplesheet). fasterq-dump runs in a per-run temp dir so concurrent
-# rule instances in the shared docker workdir cannot cross-talk (pigz would
-# otherwise glob another instance's fastq). Same no-outputs convention as
-# sra_fastq_ftp: the produced file set is data-dependent.
+# sra-tools 3.2.1) into compressed FastQ with the upstream 2.0.0 naming:
+# `--outfile <prefix>.fastq` for both layouts (`--split-files` yields
+# `<prefix>_1.fastq.gz` / `<prefix>_2.fastq.gz` for paired runs; prefix =
+# sample_name or <experiment>_<run>), the paired "third file" moved aside by the upstream
+# `mv $outfile $prefix || echo 'No third file'` guard — the workaround for
+# the '.'-in-path bug (ncbi/sra-tools#865) — then pigz. Files land in
+# ngs/fastq/ and the samplesheet references the actual per-branch file names
+# (see sra_to_samplesheet). fasterq-dump runs in a per-run temp dir so
+# concurrent rule instances in the shared docker workdir cannot cross-talk.
+# Same no-outputs convention as sra_fastq_ftp: the produced file set is
+# data-dependent.
 # ---------------------------------------------------------------------------
 [[rules]]
 name = "sra_fastq_sratools"
 description = "Convert prefetched SRA records to compressed FastQ with fasterq-dump and pigz"
-input = ["{config.out_dir}/metadata/{sample}.runinfo_ftp.tsv"]
+input = ["{config.out_dir}/ngs/metadata/{sample}.runinfo_owned.tsv"]
 output = []
-depends_on = ["sra_prefetch"]
-# As with sra_prefetch: the dbgap variant takes over when a certificate is
-# configured; skipped in the default config, so the default plan is unchanged.
-when = '!config.skip_fastq_download && config.download_method == "sratools" && config.dbgap_key == ""'
+depends_on = ["sra_prefetch", "sra_sample_names"]
+when = 'wildcard.group == "sra" && !config.skip_download && config.download_method == "sratools" && config.dbgap_key == ""'
 shell = """
 set -eu
 tsv="{input}"
-sra_dir="{config.out_dir}/sra/{sample}"
-fastq_dir="{config.out_dir}/fastq"
+sra_dir="{config.out_dir}/ngs/sra/{sample}"
+fastq_dir="{config.out_dir}/ngs/fastq"
+name_map="{config.out_dir}/ngs/metadata/sample_names.tsv"
 mkdir -p "$fastq_dir"
 
-# Fresh NCBI settings as in sra_prefetch (fasterq-dump requires them too)
-guid=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || date +%s%N)
-printf '/LIBS/GUID = "%s"\\n/libs/cloud/report_instance_identity = "true"\\n' "$guid" > ".ncbi_{sample}.mkfg"
-export NCBI_SETTINGS="$PWD/.ncbi_{sample}.mkfg"
+# fasterq-dump runs from a per-run temp dir, so the prefetch path and the
+# output directory must be absolute before the subshell changes directory
+# (out_dir is relative in the Docker workdir).
+case "$sra_dir" in
+    /*) ;;
+    *) sra_dir="$PWD/$sra_dir" ;;
+esac
+case "$fastq_dir" in
+    /*) ;;
+    *) fastq_dir="$PWD/$fastq_dir" ;;
+esac
+
+# Shared NCBI settings (fasterq-dump requires them too)
+source scripts/ncbi_settings.sh
+source scripts/sample_name_prefix.sh
+ncbi_settings "{config.out_dir}/ngs/custom"
 
 # Resolve column indices from the header (default ENA metadata fields)
 header=$(head -n 1 "$tsv")
-col_of() {
-    printf '%s\\n' "$header" | tr '\\t' '\\n' | grep -nx "$1" | cut -d: -f1
-}
+source scripts/runinfo_columns.sh
 c_id=$(col_of id)
 c_run=$(col_of run_accession)
 c_se=$(col_of single_end)
 
 # One row per run: fasterq-dump the prefetched record, compress with pigz
 tail -n +2 "$tsv" | while read -r line; do
-    run_id=$(printf '%s' "$line" | cut -f "$c_id")
-    run=$(printf '%s' "$line" | cut -f "$c_run")
-    se=$(printf '%s' "$line" | cut -f "$c_se")
+    run_id=$(field_of "$line" "$c_id")
+    run=$(field_of "$line" "$c_run")
+    se=$(field_of "$line" "$c_se")
     if [ -z "$run" ]; then
         echo "WARNING: no run accession for ${run_id}; skipping" >&2
         continue
     fi
+    prefix=$(sample_name_prefix "$run" "$run_id" "$name_map")
     sra_file="$sra_dir/$run"
     if [ ! -d "$sra_file" ]; then
         echo "ERROR: prefetched SRA directory for ${run} not found in $sra_dir" >&2
         exit 1
     fi
     d=".fd_{sample}_${run}"
+    # A failed attempt may leave a partial temp dir behind; start clean so
+    # engine retries cannot mix stale files into the output.
+    rm -rf "$d"
     mkdir -p "$d"
     (
         cd "$d"
-        # Upstream 1.13.0 SRATOOLS_FASTERQDUMP: the outfile is always
+        # Upstream SRATOOLS_FASTERQDUMP: the outfile is always
         # <prefix>.fastq; for paired-end runs the "third file" (the outfile
         # itself) is moved out of pigz' *.fastq glob — the workaround for the
         # '.'-in-path bug (ncbi/sra-tools#865).
-        outfile="${run_id}.fastq"
+        outfile="${prefix}.fastq"
         fasterq-dump --split-files --include-technical --threads 2 --outfile "$outfile" "$sra_file"
         if [ "$se" != "true" ]; then
-            mv "$outfile" "$run_id" || echo 'No third file'
+            mv "$outfile" "$prefix" || echo 'No third file'
         fi
         pigz --no-name --processes 2 ./*.fastq
         mv ./*.fastq.gz "$fastq_dir/"
@@ -483,29 +741,27 @@ memory = "8G"
 time_limit = "4h"
 
 [rules.environment]
-# Upstream 1.13.0 replaced the patched mulled image (sra-tools 2.11.0 + pigz
-# 2.6) with the Seqera Wave image sra-tools 3.2.1 + pigz 2.8 (the module's
-# local sratools-fasterqdump.diff patch is gone).
-docker = "community.wave.seqera.io/library/sra-tools_pigz:4a694d823f6f7fcf"
+# Upstream 2.0.0 Seqera Wave image: sra-tools 3.2.1 + pigz 2.8
+docker = "community.wave.seqera.io/library/sra-tools_pigz:dd7a0b6dd85ec25a"
 
 # ---------------------------------------------------------------------------
 # fastq-dl download path (upstream FASTQDL module, download_method =
-# 'fastq-dl', added in nf-core/fetchngs 1.13.0, PR 353/395)
+# 'fastq-dl', added in nf-core/fetchngs 1.13.0)
 #
 # fastq-dl queries ENA directly and downloads from ENA's own mirrors,
-# bypassing the NCBI/SRA endpoints (upstream module docs). The upstream
-# module runs `fastq-dl ${ext.args} --prefix <meta.id> --accession
-# <run_accession> --cpus <task.cpus> --outdir .` — ext.args is unset for
-# this process (no withName block adds it), so no extra flags. The tool's
-# own output names are carried into the samplesheet (see sra_to_samplesheet:
-# `<run>[_1|_2].fastq.gz`), and the module's publishDirs stage
-# `<meta.id>-run-info.tsv` (+ the paired-run `<meta.id>-run-mergers.tsv`,
-# upstream output optional: true) into the metadata dir — replicated by the
-# moves below. Upstream's `branch` routes every run that has an FTP or fasp
-# link here under this method; runs without either link go to the sratools
-# subworkflow — the when-gated sra_prefetch_fallback /
-# sra_fastq_sratools_fallback rules carry that triage unconditionally for
-# this method (their filter skips exactly the rows this rule processes).
+# bypassing the NCBI/SRA endpoints. Upstream runs
+# `fastq-dl ${ext.args} --prefix <meta.id> --accession <run_accession>
+# --cpus <task.cpus> --outdir .`, with ext.args from --extra_fastqdl_args
+# (2.0.0, e.g. '--protocol https'). The tool's own output names are carried
+# into the samplesheet (`<run>[_1|_2].fastq.gz`), and the module's
+# publishDirs stage `<meta.id>-run-info.tsv` (+ the paired-run
+# `<meta.id>-run-mergers.tsv`, upstream output optional: true) into
+# ngs/metadata — replicated by the moves below. Upstream's `branch` routes
+# every run that has an FTP or fasp link here under this method; runs
+# without either link go to the sratools subworkflow — the when-gated
+# sra_prefetch_fallback / sra_fastq_sratools_fallback rules carry that triage
+# unconditionally for this method. --sample_names is rejected upstream (and
+# by sra_sample_names) because fastq-dl names files by run accession.
 # No outputs declared on purpose (data-dependent file set, same convention as
 # the other download rules); the fastq-dl tool's own checksum verification is
 # the integrity gate — upstream adds no md5sum pass for this branch.
@@ -513,21 +769,20 @@ docker = "community.wave.seqera.io/library/sra-tools_pigz:4a694d823f6f7fcf"
 [[rules]]
 name = "sra_fastq_fastqdl"
 description = "Download FastQ files per run with fastq-dl from the ENA mirrors and stage the run-info/mergers tables"
-input = ["{config.out_dir}/metadata/{sample}.runinfo_ftp.tsv"]
+input = ["{config.out_dir}/ngs/metadata/{sample}.runinfo_owned.tsv"]
 output = []
-when = '!config.skip_fastq_download && config.download_method == "fastq-dl"'
+depends_on = ["sra_sample_names"]
+when = 'wildcard.group == "sra" && !config.skip_download && config.download_method == "fastq-dl"'
 shell = """
 set -eu
 tsv="{input}"
-fastq_dir="{config.out_dir}/fastq"
-meta_dir="{config.out_dir}/metadata"
+fastq_dir="{config.out_dir}/ngs/fastq"
+meta_dir="{config.out_dir}/ngs/metadata"
 mkdir -p "$fastq_dir" "$meta_dir"
 
 # Resolve column indices from the header (default ENA metadata fields)
 header=$(head -n 1 "$tsv")
-col_of() {
-    printf '%s\\n' "$header" | tr '\\t' '\\n' | grep -nx "$1" | cut -d: -f1
-}
+source scripts/runinfo_columns.sh
 c_id=$(col_of id)
 c_run=$(col_of run_accession)
 c_fq1=$(col_of fastq_1)
@@ -536,10 +791,10 @@ c_fasp=$(col_of fastq_aspera)
 # One row per run: runs without both download links are triaged to the
 # sratools fallback rules (upstream branch), everything else goes to fastq-dl
 tail -n +2 "$tsv" | while read -r line; do
-    run_id=$(printf '%s' "$line" | cut -f "$c_id")
-    run=$(printf '%s' "$line" | cut -f "$c_run")
-    fq1=$(printf '%s' "$line" | cut -f "$c_fq1")
-    fasp=$(printf '%s' "$line" | cut -f "$c_fasp")
+    run_id=$(field_of "$line" "$c_id")
+    run=$(field_of "$line" "$c_run")
+    fq1=$(field_of "$line" "$c_fq1")
+    fasp=$(field_of "$line" "$c_fasp")
     if [ -z "$fq1" ] && [ -z "$fasp" ]; then
         echo "WARNING: no FTP/fasp link for ${run_id}; handled by the per-run sratools fallback (sra_prefetch_fallback + sra_fastq_sratools_fallback), skipping here" >&2
         continue
@@ -552,8 +807,9 @@ tail -n +2 "$tsv" | while read -r line; do
     mkdir -p "$d"
     (
         cd "$d"
-        # Upstream FASTQDL script block (task.ext.args empty for this process)
+        # Upstream FASTQDL script block with ext.args = --extra_fastqdl_args
         fastq-dl \\
+            {config.extra_fastqdl_args} \\
             --prefix ${run_id} \\
             --accession ${run} \\
             --cpus 2 \\
@@ -577,8 +833,8 @@ memory = "12G"
 time_limit = "4h"
 
 [rules.environment]
-# Upstream 1.13.0 FASTQDL pin (Seqera Wave, fastq-dl 4.0.1, PR 395)
-docker = "community.wave.seqera.io/library/fastq-dl:4.0.1--fd5420f75c055a44"
+# Upstream 2.0.0 FASTQDL pin (nf-core module update, fastq-dl 4.0.1)
+docker = "community.wave.seqera.io/library/fastq-dl:4.0.1--0758300a069ba945"
 
 # ---------------------------------------------------------------------------
 # Per-run sra-tools fallback (upstream SRA workflow `branch`, download_method
@@ -590,25 +846,26 @@ docker = "community.wave.seqera.io/library/fastq-dl:4.0.1--fd5420f75c055a44"
 # fasterq-dump per run (branch condition `!meta.fastq_aspera && !meta.fastq_1`)
 # — for download_method = 'ftp', 'aspera' AND 'fastq-dl' alike. oxo-flow
 # cannot branch per row, so the triage is ported as when-gated branches:
-# off by default for 'ftp'/'aspera' (plan-stable), on by default for
-# 'fastq-dl'. When enabled, these two rules prefetch exactly that subset (the
-# shared scripts re-derive it from the runinfo tsv) and the FTP rule keeps
-# downloading the runs that do have links; under 'aspera' the FTP-link-but-
-# no-fasp subset is downloaded by sra_fastq_ftp_aspera_fallback. Like
-# upstream (which passes params.dbgap_key to the sratools subworkflow for
-# every method), a configured dbGaP certificate flows into the triage too —
-# the public path (empty dbgap_key) is unchanged. Same no-outputs convention
-# as the sratools-method branch: intermediates land in
-# results/sra/{sample}/ (per-run directories with sra-tools 3.2.1), the
-# produced fastq set is data-dependent.
+# on by default for 'ftp'/'aspera' (sra_tools_fallback = true, matching
+# upstream) and for 'fastq-dl'. Set sra_tools_fallback = false to opt out.
+# When enabled, these two rules prefetch exactly that subset and
+# the FTP rule keeps downloading the runs that do have links; under 'aspera'
+# the FTP-link-but-no-fasp subset is downloaded by
+# sra_fastq_ftp_aspera_fallback. Like upstream (which passes params.dbgap_key
+# to the sratools subworkflow for every method), a configured dbGaP
+# certificate flows into the triage too — the public path (empty dbgap_key)
+# is unchanged. Same no-outputs convention as the sratools-method branch:
+# intermediates land in results/ngs/sra/{sample}/, the produced fastq set is
+# data-dependent.
 # ---------------------------------------------------------------------------
 [[rules]]
 name = "sra_prefetch_fallback"
 description = "Prefetch SRA records for runs without FTP/fasp links (upstream per-run sratools fallback) and validate them with vdb-validate"
-input = ["{config.out_dir}/metadata/{sample}.runinfo_ftp.tsv"]
+input = ["{config.out_dir}/ngs/metadata/{sample}.runinfo_owned.tsv"]
 output = []
-when = '!config.skip_fastq_download && (((config.download_method == "ftp" || config.download_method == "aspera") && config.sra_tools_fallback) || config.download_method == "fastq-dl")'
-shell = "bash scripts/sra_prefetch_runs.sh --fallback \"{input}\" \"{config.out_dir}/sra/{sample}\" \"{config.dbgap_key}\""
+depends_on = ["sra_sample_names"]
+when = 'wildcard.group == "sra" && !config.skip_download && (((config.download_method == "ftp" || config.download_method == "aspera") && config.sra_tools_fallback) || config.download_method == "fastq-dl")'
+shell = "bash scripts/sra_prefetch_runs.sh --fallback \"{input}\" \"{config.out_dir}/ngs/sra/{sample}\" \"{config.dbgap_key}\""
 retries = 2
 
 [rules.resources]
@@ -617,16 +874,16 @@ memory = "2G"
 time_limit = "4h"
 
 [rules.environment]
-docker = "quay.io/biocontainers/sra-tools:3.2.1--h4304569_1"
+docker = "community.wave.seqera.io/library/sra-tools_curl:c1e36977de327cd2"
 
 [[rules]]
 name = "sra_fastq_sratools_fallback"
 description = "Convert prefetched SRA records of fallback runs to compressed FastQ with fasterq-dump and pigz"
-input = ["{config.out_dir}/metadata/{sample}.runinfo_ftp.tsv"]
+input = ["{config.out_dir}/ngs/metadata/{sample}.runinfo_owned.tsv"]
 output = []
-depends_on = ["sra_prefetch_fallback"]
-when = '!config.skip_fastq_download && (((config.download_method == "ftp" || config.download_method == "aspera") && config.sra_tools_fallback) || config.download_method == "fastq-dl")'
-shell = "bash scripts/sra_fastq_sratools_runs.sh --fallback \"{input}\" \"{config.out_dir}/sra/{sample}\" \"{config.out_dir}/fastq\" \"{config.dbgap_key}\""
+depends_on = ["sra_prefetch_fallback", "sra_sample_names"]
+when = 'wildcard.group == "sra" && !config.skip_download && (((config.download_method == "ftp" || config.download_method == "aspera") && config.sra_tools_fallback) || config.download_method == "fastq-dl")'
+shell = "bash scripts/sra_fastq_sratools_runs.sh --fallback \"{input}\" \"{config.out_dir}/ngs/sra/{sample}\" \"{config.out_dir}/ngs/fastq\" \"{config.dbgap_key}\" \"{config.out_dir}/ngs/metadata/sample_names.tsv\""
 retries = 2
 
 [rules.resources]
@@ -635,7 +892,7 @@ memory = "8G"
 time_limit = "4h"
 
 [rules.environment]
-docker = "community.wave.seqera.io/library/sra-tools_pigz:4a694d823f6f7fcf"
+docker = "community.wave.seqera.io/library/sra-tools_pigz:dd7a0b6dd85ec25a"
 
 # ---------------------------------------------------------------------------
 # dbGaP branch (upstream --dbgap_key, download_method = 'sratools' +
@@ -647,16 +904,16 @@ docker = "community.wave.seqera.io/library/sra-tools_pigz:4a694d823f6f7fcf"
 # unchanged. When dbgap_key is set, these two rules take over from
 # sra_prefetch / sra_fastq_sratools (which are gated off in that case) and
 # pass the certificate through verbatim exactly like upstream: prefetch
-# `--ngc`/`--perm` (SRATOOLS_PREFETCH shell logic) and
-# fasterq-dump `--ngc`/`--perm` (SRATOOLS_FASTERQDUMP script logic).
+# `--ngc`/`--perm` and fasterq-dump `--ngc`/`--perm`.
 # ---------------------------------------------------------------------------
 [[rules]]
 name = "sra_prefetch_dbgap"
 description = "Prefetch SRA records with a dbGaP authorized-access certificate and validate them with vdb-validate"
-input = ["{config.out_dir}/metadata/{sample}.runinfo_ftp.tsv"]
+input = ["{config.out_dir}/ngs/metadata/{sample}.runinfo_owned.tsv"]
 output = []
-when = '!config.skip_fastq_download && config.download_method == "sratools" && config.dbgap_key != ""'
-shell = "bash scripts/sra_prefetch_runs.sh \"{input}\" \"{config.out_dir}/sra/{sample}\" \"{config.dbgap_key}\""
+depends_on = ["sra_sample_names"]
+when = 'wildcard.group == "sra" && !config.skip_download && config.download_method == "sratools" && config.dbgap_key != ""'
+shell = "bash scripts/sra_prefetch_runs.sh \"{input}\" \"{config.out_dir}/ngs/sra/{sample}\" \"{config.dbgap_key}\""
 retries = 2
 
 [rules.resources]
@@ -665,16 +922,16 @@ memory = "2G"
 time_limit = "4h"
 
 [rules.environment]
-docker = "quay.io/biocontainers/sra-tools:3.2.1--h4304569_1"
+docker = "community.wave.seqera.io/library/sra-tools_curl:c1e36977de327cd2"
 
 [[rules]]
 name = "sra_fastq_sratools_dbgap"
 description = "Convert prefetched SRA records to compressed FastQ with fasterq-dump and pigz, using a dbGaP authorized-access certificate"
-input = ["{config.out_dir}/metadata/{sample}.runinfo_ftp.tsv"]
+input = ["{config.out_dir}/ngs/metadata/{sample}.runinfo_owned.tsv"]
 output = []
-depends_on = ["sra_prefetch_dbgap"]
-when = '!config.skip_fastq_download && config.download_method == "sratools" && config.dbgap_key != ""'
-shell = "bash scripts/sra_fastq_sratools_runs.sh \"{input}\" \"{config.out_dir}/sra/{sample}\" \"{config.out_dir}/fastq\" \"{config.dbgap_key}\""
+depends_on = ["sra_prefetch_dbgap", "sra_sample_names"]
+when = 'wildcard.group == "sra" && !config.skip_download && config.download_method == "sratools" && config.dbgap_key != ""'
+shell = "bash scripts/sra_fastq_sratools_runs.sh \"{input}\" \"{config.out_dir}/ngs/sra/{sample}\" \"{config.out_dir}/ngs/fastq\" \"{config.dbgap_key}\" \"{config.out_dir}/ngs/metadata/sample_names.tsv\""
 retries = 2
 
 [rules.resources]
@@ -683,39 +940,41 @@ memory = "8G"
 time_limit = "4h"
 
 [rules.environment]
-docker = "community.wave.seqera.io/library/sra-tools_pigz:4a694d823f6f7fcf"
+docker = "community.wave.seqera.io/library/sra-tools_pigz:dd7a0b6dd85ec25a"
 
 # ---------------------------------------------------------------------------
 # Aspera download path (upstream ASPERA_CLI, download_method = 'aspera')
 #
 # Downloads via the ENA fasp links with the Aspera CLI shipped in the pinned
 # biocontainer (anonymous `era-fasp` user — no credentials; the image is the
-# same upstream uses). Upstream 1.13.0 BREAKING change (PR 398/399): aspera-
-# cli moved 4.14.0 -> 4.20.0 and the image no longer bundles the ascp
-# client — the command bootstraps it at runtime via `ascli conf ascp install`
-# (the upstream per-process script header, executed once per rule here), so
-# the compute node needs outbound internet; and the bypass key switched from
-# the in-image DSA key to the RSA asset assets/aspera_bypass_rsa.pem (DSA is
-# deprecated), shipped here byte-identical to the upstream module asset.
-# ascp args `-QT -l 300m -P33001` from the upstream module config. Upstream
-# also sends runs without fasp links to the ftp / sra-tools branches per
-# run; that triage is ported as when-gated branches
-# (sra_fastq_ftp_aspera_fallback + sra_prefetch_fallback /
-# sra_fastq_sratools_fallback, all on sra_tools_fallback = true); without
-# it, such runs are skipped with a warning (deviation, see README).
+# same upstream uses). Upstream 2.0.0 update (PR 418): aspera-cli 4.28.0.
+# The image does not bundle the ascp client — the command bootstraps it at
+# runtime via `ascli conf ascp install` (the upstream per-process script
+# header, executed once per rule here), so the compute node needs outbound
+# internet. The RSA bypass key now ships next to the installed ascp binary
+# inside the SDK directory (the 1.13.0 `assets/aspera_bypass_rsa.pem` asset
+# is gone); upstream locates it via `$(dirname "$ASCP")`. ascp args
+# `-QT -l 300m -P33001` from the upstream module config. Prefix is the
+# --sample_names name when set, else <experiment>_<run>. Upstream also sends
+# runs without fasp links to the ftp / sra-tools branches per run; that
+# triage is ported as when-gated branches (sra_fastq_ftp_aspera_fallback +
+# sra_prefetch_fallback / sra_fastq_sratools_fallback, all on
+# sra_tools_fallback = true); without it, such runs are skipped with a
+# warning (deviation, see README).
 # ---------------------------------------------------------------------------
 [[rules]]
 name = "sra_fastq_aspera"
 description = "Download FastQ files for each run via ENA fasp links with Aspera CLI and verify ENA md5 sums"
-input = ["{config.out_dir}/metadata/{sample}.runinfo_ftp.tsv"]
+input = ["{config.out_dir}/ngs/metadata/{sample}.runinfo_owned.tsv"]
 output = []
-when = '!config.skip_fastq_download && config.download_method == "aspera"'
+depends_on = ["sra_sample_names"]
+when = 'wildcard.group == "sra" && !config.skip_download && config.download_method == "aspera"'
 shell = """
 set -eu
 
-# Upstream ASPERA_CLI 1.13.0 script header: the 4.20.0 image no longer ships
+# Upstream ASPERA_CLI 2.0.0 script header: the 4.28.0 image does not ship
 # ascp; download it at runtime (idempotent) and locate the binary. The RSA
-# bypass key is the upstream module asset (DSA key deprecated).
+# bypass key is installed next to ascp in the SDK directory.
 export GEM_HOME="${GEM_HOME:-/usr/local/share/rubygems}"
 if [ ! -w "${HOME:-/}" ]; then
     export HOME=$(mktemp -d)
@@ -723,21 +982,25 @@ fi
 if [ ! -d "${HOME}/.aspera/sdk" ]; then
     ascli conf ascp install 1>&2
 fi
-ASCP=$(find "${HOME}/.aspera/sdk" -name "ascp" -type f | head -1)
-BYPASS_KEY="assets/aspera_bypass_rsa.pem"
+ASCP=$(find "${HOME}/.aspera/sdk" -name ascp -type f -print -quit)
+[ -n "$ASCP" ] || { echo "ascp not found under ${HOME}/.aspera/sdk" >&2; exit 1; }
+BYPASS_KEY="$(dirname "$ASCP")/aspera_bypass_rsa.pem"
+[ -f "$BYPASS_KEY" ] || { echo "Bypass key not found: $BYPASS_KEY" >&2; exit 1; }
 
 tsv="{input}"
-fastq_dir="{config.out_dir}/fastq"
+fastq_dir="{config.out_dir}/ngs/fastq"
 md5_dir="$fastq_dir/md5"
+name_map="{config.out_dir}/ngs/metadata/sample_names.tsv"
 mkdir -p "$fastq_dir" "$md5_dir"
+
+source scripts/sample_name_prefix.sh
 
 # Resolve column indices from the header (default ENA metadata fields;
 # fastq_aspera is part of the upstream default field list)
 header=$(head -n 1 "$tsv")
-col_of() {
-    printf '%s\\n' "$header" | tr '\\t' '\\n' | grep -nx "$1" | cut -d: -f1
-}
+source scripts/runinfo_columns.sh
 c_id=$(col_of id)
+c_run=$(col_of run_accession)
 c_fasp=$(col_of fastq_aspera)
 c_md51=$(col_of md5_1)
 c_md52=$(col_of md5_2)
@@ -745,13 +1008,15 @@ c_se=$(col_of single_end)
 
 # One row per run: download each FastQ file over fasp and verify its md5sum
 tail -n +2 "$tsv" | while read -r line; do
-    run_id=$(printf '%s' "$line" | cut -f "$c_id")
-    fasp=$(printf '%s' "$line" | cut -f "$c_fasp")
-    md51=$(printf '%s' "$line" | cut -f "$c_md51")
+    run_id=$(field_of "$line" "$c_id")
+    run=$(field_of "$line" "$c_run")
+    fasp=$(field_of "$line" "$c_fasp")
+    md51=$(field_of "$line" "$c_md51")
     if [ -z "$fasp" ]; then
         echo "WARNING: no fasp link for ${run_id}; upstream routes this run to the ftp/sra-tools branches per run — ported as sra_fastq_ftp_aspera_fallback + sra_prefetch_fallback when sra_tools_fallback = true, skipping here" >&2
         continue
     fi
+    prefix=$(sample_name_prefix "$run" "$run_id" "$name_map")
     # Download only when the file is absent or fails its md5 (idempotent
     # re-runs, same pattern as the ftp branch)
     fetch_verified() {
@@ -763,21 +1028,21 @@ tail -n +2 "$tsv" | while read -r line; do
             return 0
         fi
         rm -f "$out"
-        # Upstream 1.13.0 invokes the runtime-installed client with the RSA
-        # bypass key (upstream script: `"$ASCP" ${args} -i "$BYPASS_KEY" ...`)
+        # Upstream invokes the runtime-installed client with the RSA bypass
+        # key (upstream script: `"$ASCP" ${args} -i "$BYPASS_KEY" ...`)
         "$ASCP" -QT -l 300m -P33001 -i "$BYPASS_KEY" "era-fasp@$url" "$out" || exit 1
         printf '%s  %s\\n' "$expected" "$base" > "$md5_dir/${base}.md5"
         (cd "$fastq_dir" && md5sum -c "md5/${base}.md5") || exit 1
     }
-    fasp1=$(printf '%s' "$line" | cut -f "$c_fasp" | cut -d';' -f1)
-    fasp2=$(printf '%s' "$line" | cut -f "$c_fasp" | cut -d';' -f2)
-    se=$(printf '%s' "$line" | cut -f "$c_se")
+    fasp1=$(field_of "$line" "$c_fasp" | cut -d';' -f1)
+    fasp2=$(field_of "$line" "$c_fasp" | cut -d';' -f2)
+    se=$(field_of "$line" "$c_se")
     if [ "$se" = "true" ]; then
-        fetch_verified "$fasp1" "$fastq_dir/${run_id}.fastq.gz" "$md51"
+        fetch_verified "$fasp1" "$fastq_dir/${prefix}.fastq.gz" "$md51"
     else
-        md52=$(printf '%s' "$line" | cut -f "$c_md52")
-        fetch_verified "$fasp1" "$fastq_dir/${run_id}_1.fastq.gz" "$md51"
-        fetch_verified "$fasp2" "$fastq_dir/${run_id}_2.fastq.gz" "$md52"
+        md52=$(field_of "$line" "$c_md52")
+        fetch_verified "$fasp1" "$fastq_dir/${prefix}_1.fastq.gz" "$md51"
+        fetch_verified "$fasp2" "$fastq_dir/${prefix}_2.fastq.gz" "$md52"
     fi
 done
 """
@@ -789,34 +1054,31 @@ memory = "4G"
 time_limit = "4h"
 
 [rules.environment]
-# aspera-cli 4.20.0--hdfd78af_0 (upstream 1.13.0 pin; conda env
-# bioconda::aspera-cli=4.20.0). ascp itself arrives at runtime via the
-# script header above — the image only carries the ascli bootstrapper.
-docker = "quay.io/biocontainers/aspera-cli:4.20.0--hdfd78af_0"
+# Upstream 2.0.0 aspera-cli pin (bioconda::aspera-cli=4.28.0). ascp itself
+# arrives at runtime via the script header above — the image only carries the
+# ascli bootstrapper.
+docker = "quay.io/biocontainers/aspera-cli:4.28.0--hdfd78af_0"
 
 # ---------------------------------------------------------------------------
 # Per-run FTP fallback for the aspera method (upstream SRA workflow
 # `branch`, download_method = 'aspera' + sra_tools_fallback = true)
 #
-# Upstream triages each run at runtime regardless of the download method:
-# with download_method = 'aspera', runs that have an FTP link (fastq_1) but
-# no fasp link (fastq_aspera) are sent to the FTP process per run (branch
-# condition `meta.fastq_1 && !meta.fastq_aspera`). Ported as a when-gated
-# branch (same toggle as the sra-tools fallback), off by default so the
-# default plan is unchanged: when enabled, the shared script partitions the
-# runinfo tsv with the aspera and sra-tools rules — every run is downloaded
-# exactly once, by whichever branch upstream's `branch` would pick. Same
-# no-outputs convention as sra_fastq_ftp / sra_fastq_aspera: the produced
-# file set is data-dependent; the md5sum verification inside the command is
-# the correctness gate.
+# With download_method = 'aspera', runs that have an FTP link (fastq_1) but
+# no fasp link (fastq_aspera) are sent to the FTP process per run. Ported as
+# a when-gated branch (same toggle as the sra-tools fallback), on by default
+# via sra_tools_fallback = true (set false to opt out). Same no-outputs
+# convention as
+# sra_fastq_ftp / sra_fastq_aspera: the produced file set is data-dependent;
+# the md5sum verification inside the command is the correctness gate.
 # ---------------------------------------------------------------------------
 [[rules]]
 name = "sra_fastq_ftp_aspera_fallback"
 description = "Download via FTP the runs without a fasp link (upstream per-run ftp fallback under download_method = 'aspera') and verify ENA md5 sums"
-input = ["{config.out_dir}/metadata/{sample}.runinfo_ftp.tsv"]
+input = ["{config.out_dir}/ngs/metadata/{sample}.runinfo_owned.tsv"]
 output = []
-when = '!config.skip_fastq_download && config.download_method == "aspera" && config.sra_tools_fallback'
-shell = "bash scripts/sra_fastq_ftp_aspera_runs.sh \"{input}\" \"{config.out_dir}\""
+depends_on = ["sra_sample_names"]
+when = 'wildcard.group == "sra" && !config.skip_download && config.download_method == "aspera" && config.sra_tools_fallback'
+shell = "bash scripts/sra_fastq_ftp_aspera_runs.sh \"{input}\" \"{config.out_dir}\" \"{config.out_dir}/ngs/metadata/sample_names.tsv\""
 retries = 2
 
 [rules.resources]
@@ -825,30 +1087,32 @@ memory = "12G"
 time_limit = "4h"
 
 [rules.environment]
-# Same Seqera Wave gzip+wget image as sra_fastq_ftp (upstream 1.13.0)
+# Same Seqera Wave gzip+wget image as sra_fastq_ftp
 docker = "community.wave.seqera.io/library/gzip_wget:041a8ba200c3fa3f"
 
 # ---------------------------------------------------------------------------
 # Auto-create samplesheet + id mappings (upstream SRA_TO_SAMPLESHEET in
-# 1.12.0; in 1.13.0 the logic lives in the CHANNEL_SRA_CREATE_CSV
+# 1.12.0; in 2.0.0 the logic lives in the CHANNEL_SRA_CREATE_CSV
 # subworkflow's buildPipelineMap + the per-run FastQ-name rewrite in
 # workflows/fetchngs.nf)
 # ---------------------------------------------------------------------------
 [[rules]]
 name = "sra_to_samplesheet"
 description = "Create a samplesheet row per run and the sample-id mappings file"
-input = ["{config.out_dir}/metadata/{sample}.runinfo_ftp.tsv"]
+input = ["{config.out_dir}/ngs/metadata/{sample}.runinfo_owned.tsv"]
 output = [
-    "{config.out_dir}/samplesheet/{sample}.samplesheet.csv",
-    "{config.out_dir}/samplesheet/{sample}.mappings.csv",
+    "{config.out_dir}/ngs/samplesheet/{sample}.samplesheet.csv",
+    "{config.out_dir}/ngs/samplesheet/{sample}.mappings.csv",
 ]
 # Exactly one of the download branch sets is active per run (download_method
 # + sra_tools_fallback/dbgap_key); the others are skipped and skipped rules
 # satisfy dependencies, so listing all of them is safe. The samplesheet must
 # wait for every branch: whichever one runs produces the fastq files the
-# sheet references (the file naming follows the upstream 1.13.0 `branch`
-# closure per run — see scripts/sra_to_samplesheet.py).
+# sheet references, and --sample_names must have resolved the prefixes.
+# With skip_download no FastQ is produced, so the ENA links are written
+# instead (upstream keeps the metadata channel unchanged in that case).
 depends_on = [
+    "sra_sample_names",
     "sra_fastq_ftp",
     "sra_fastq_sratools",
     "sra_fastq_fastqdl",
@@ -859,8 +1123,8 @@ depends_on = [
     "sra_prefetch_dbgap",
     "sra_fastq_sratools_dbgap",
 ]
-when = "!config.skip_fastq_download"
-shell = "python scripts/sra_to_samplesheet.py \"{input}\" \"{output[0]}\" \"{output[1]}\" \"{config.out_dir}\" \"{config.nf_core_pipeline}\" \"{config.nf_core_rnaseq_strandedness}\" \"{config.sample_mapping_fields}\" \"{config.download_method}\""
+when = 'wildcard.group == "sra"'
+shell = "python scripts/sra_to_samplesheet.py \"{input}\" \"{output[0]}\" \"{output[1]}\" \"{config.out_dir}\" \"{config.nf_core_pipeline}\" \"{config.nf_core_rnaseq_strandedness}\" \"{config.sample_mapping_fields}\" \"{config.download_method}\" \"{config.out_dir}/ngs/metadata/sample_names.tsv\" \"{config.skip_download}\""
 localrule = true
 
 [rules.resources]
@@ -872,37 +1136,41 @@ docker = "quay.io/biocontainers/python:3.9--1"
 
 # ---------------------------------------------------------------------------
 # Merge per-id samplesheets into the final samplesheet
-# (upstream `collectFile(name:'samplesheet.csv', storeDir: outdir/samplesheet)`)
+# (upstream `collectFile(name:'samplesheet.csv', storeDir: outdir/ngs/samplesheet)`)
 # ---------------------------------------------------------------------------
 [[rules]]
 name = "combine_samplesheets"
-description = "Concatenate per-id samplesheets (header once) into the final samplesheet.csv"
-input = []
-expand_inputs = [
-    { pattern = "{config.out_dir}/samplesheet/{sample}.samplesheet.csv", variables = { sample = "config.samples_list" } }
-]
-output = ["{config.out_dir}/samplesheet/samplesheet.csv"]
+description = "Concatenate the selected per-id samplesheets (header once) into the final samplesheet.csv"
+input = [".fetchngs/sra_ids.txt"]
+output = ["{config.out_dir}/ngs/samplesheet/samplesheet.csv"]
 depends_on = ["sra_to_samplesheet"]
-when = "!config.skip_fastq_download"
+when = 'wc_lines(".fetchngs/sra_ids.txt") > 0'
 target = true
 shell = """
-set -eu
+set -euo pipefail
 out={output[0]}
-mkdir -p {config.out_dir}/samplesheet
-files=$(echo {input} | tr ' ' '\\n' | sort)
-if [ -z "$files" ]; then
-    : > "$out"
-else
-    # Upstream CHANNEL_SRA_CREATE_CSV (1.13.0): collectFile(newLine: true,
-    # keepHeader: true, sort: true) — the header is kept once and the value
-    # rows are sorted lexicographically (Groovy natural String order = byte
-    # order; the per-id files all carry the identical header, so sorting the
-    # collected "header\\nvalues" strings reduces to sorting the value rows).
-    head -n 1 $(echo "$files" | head -n 1) > "$out"
-    for f in $files; do
-        tail -n +2 "$f"
-    done | LC_ALL=C sort >> "$out"
-fi
+mkdir -p {config.out_dir}/ngs/samplesheet
+ids=$(cat "{input}")
+files=""
+for id in $ids; do
+    f="{config.out_dir}/ngs/samplesheet/$id.samplesheet.csv"
+    [ -f "$f" ] || { echo "ERROR: expected per-id samplesheet $f was not produced" >&2; exit 1; }
+    # A fully shadowed id (overlapping accession) has no rows and writes an
+    # empty file; skip it so its header cannot leak into the aggregate.
+    [ -s "$f" ] || continue
+    files="$files $f"
+done
+[ -n "$files" ] || { echo "ERROR: no non-empty per-id samplesheets" >&2; exit 1; }
+files=$(echo $files | tr ' ' '\\n' | sort)
+# Upstream CHANNEL_SRA_CREATE_CSV: collectFile(newLine: true,
+# keepHeader: true, sort: true) — the header is kept once and the value
+# rows are sorted lexicographically (Groovy natural String order = byte
+# order; the per-id files all carry the identical header, so sorting the
+# collected "header\\nvalues" strings reduces to sorting the value rows).
+head -n 1 $(echo "$files" | head -n 1) > "$out"
+for f in $files; do
+    tail -n +2 "$f"
+done | LC_ALL=C sort >> "$out"
 """
 
 [rules.resources]
@@ -911,34 +1179,36 @@ memory = "1G"
 
 # ---------------------------------------------------------------------------
 # Merge per-id mappings into id_mappings.csv
-# (upstream `collectFile(name:'id_mappings.csv', storeDir: outdir/samplesheet)`)
+# (upstream `collectFile(name:'id_mappings.csv', storeDir: outdir/ngs/samplesheet)`)
 # ---------------------------------------------------------------------------
 [[rules]]
 name = "combine_mappings"
-description = "Concatenate per-id mappings files (header once) into the final id_mappings.csv"
-input = []
-expand_inputs = [
-    { pattern = "{config.out_dir}/samplesheet/{sample}.mappings.csv", variables = { sample = "config.samples_list" } }
-]
-output = ["{config.out_dir}/samplesheet/id_mappings.csv"]
+description = "Concatenate the selected per-id mappings files (header once) into the final id_mappings.csv"
+input = [".fetchngs/sra_ids.txt"]
+output = ["{config.out_dir}/ngs/samplesheet/id_mappings.csv"]
 depends_on = ["sra_to_samplesheet"]
-when = "!config.skip_fastq_download"
+when = 'wc_lines(".fetchngs/sra_ids.txt") > 0'
 shell = """
-set -eu
+set -euo pipefail
 out={output[0]}
-mkdir -p {config.out_dir}/samplesheet
-files=$(echo {input} | tr ' ' '\\n' | sort)
-if [ -z "$files" ]; then
-    : > "$out"
-else
-    # Upstream CHANNEL_SRA_CREATE_CSV (1.13.0): collectFile(newLine: true,
-    # keepHeader: true, sort: true) — header kept once, value rows sorted
-    # lexicographically (see the combine_samplesheets note).
-    head -n 1 $(echo "$files" | head -n 1) > "$out"
-    for f in $files; do
-        tail -n +2 "$f"
-    done | LC_ALL=C sort >> "$out"
-fi
+mkdir -p {config.out_dir}/ngs/samplesheet
+ids=$(cat "{input}")
+files=""
+for id in $ids; do
+    f="{config.out_dir}/ngs/samplesheet/$id.mappings.csv"
+    [ -f "$f" ] || { echo "ERROR: expected per-id mappings file $f was not produced" >&2; exit 1; }
+    [ -s "$f" ] || continue
+    files="$files $f"
+done
+[ -n "$files" ] || { echo "ERROR: no non-empty per-id mappings files" >&2; exit 1; }
+files=$(echo $files | tr ' ' '\\n' | sort)
+# Upstream CHANNEL_SRA_CREATE_CSV: collectFile(newLine: true,
+# keepHeader: true, sort: true) — header kept once, value rows sorted
+# lexicographically (see the combine_samplesheets note).
+head -n 1 $(echo "$files" | head -n 1) > "$out"
+for f in $files; do
+    tail -n +2 "$f"
+done | LC_ALL=C sort >> "$out"
 """
 
 [rules.resources]
@@ -951,11 +1221,15 @@ memory = "1G"
 [[rules]]
 name = "multiqc_mappings_config"
 description = "Create a MultiQC config file with sample name mappings"
-input = ["{config.out_dir}/samplesheet/id_mappings.csv"]
-output = ["{config.out_dir}/samplesheet/multiqc_config.yml"]
-when = 'config.sample_mapping_fields != ""'
+# The sra_ids manifest always exists (check_ids output), so a PRIDE-only run
+# can skip this rule without a missing-input snapshot warning; the mappings
+# file is produced by combine_mappings (same wc_lines gate).
+input = [".fetchngs/sra_ids.txt"]
+output = ["{config.out_dir}/ngs/samplesheet/multiqc_config.yml"]
+depends_on = ["combine_mappings"]
+when = 'config.sample_mapping_fields != "" && wc_lines(".fetchngs/sra_ids.txt") > 0'
 target = true
-shell = "python scripts/multiqc_mappings_config.py {input} {output[0]}"
+shell = "python scripts/multiqc_mappings_config.py \"{config.out_dir}/ngs/samplesheet/id_mappings.csv\" {output[0]}"
 
 [rules.resources]
 threads = 1
@@ -964,3 +1238,91 @@ time_limit = "4h"
 
 [rules.environment]
 docker = "quay.io/biocontainers/python:3.9--1"
+
+# ---------------------------------------------------------------------------
+# PRIDE fetch (upstream PRIDE_FETCH: PRIDEPY_STREAMFILESMETADATA +
+# PRIDEPY_DOWNLOADFILE, nf-core/fetchngs 2.0.0)
+#
+# Inputs are routed by source: PXD ids in the "pride" sample group. The
+# metadata rule lists every file of the project (name, category, size,
+# checksums, download links) under proteomics/metadata/<id>.files.json.
+# Unless skip_download is set, pride_download selects the requested
+# categories plus the SDRF file (upstream filesToDownload) and downloads
+# each file via FTP with pridepy (-p ftp, the upstream ext.args) under
+# proteomics/files/<id>/. pridepy exits 0 even when a request fails, so both
+# rules fail explicitly on an empty output (upstream module guards).
+# ---------------------------------------------------------------------------
+[[rules]]
+name = "pride_files_metadata"
+description = "Fetch the file list of a PRIDE project with pridepy"
+input = []
+depends_on = ["check_ids"]
+output = ["{config.out_dir}/proteomics/metadata/{sample}.files.json"]
+when = 'wildcard.group == "pride"'
+# Target: upstream fetches the file list with --skip_download too, so the
+# metadata rule must not be pruned when the (target) download rule is skipped.
+target = true
+shell = """
+set -eu
+pridepy stream-files-metadata \\
+    -a "{sample}" \\
+    -o "{output[0]}"
+
+# pridepy exits 0 even when the request fails, so fail explicitly on an empty file
+[ -s "{output[0]}" ] || { echo "ERROR: No file metadata returned for {sample}" >&2; exit 1; }
+"""
+# Upstream withName: 'PRIDEPY_.*' { maxRetries = 2 }
+retries = 2
+retry_delay = "10s"
+
+[rules.resources]
+threads = 1
+memory = "6G"
+time_limit = "4h"
+
+[rules.environment]
+docker = "quay.io/biocontainers/pridepy:0.0.16--pyhdfd78af_0"
+
+[[rules]]
+name = "pride_download"
+description = "Download the selected category files of a PRIDE project via FTP with pridepy"
+input = ["{config.out_dir}/proteomics/metadata/{sample}.files.json"]
+output = []
+depends_on = ["pride_files_metadata"]
+when = 'wildcard.group == "pride" && !config.skip_download'
+target = true
+shell = """
+set -eu
+json="{input}"
+files_dir="{config.out_dir}/proteomics/files/{sample}"
+list=".pride_{sample}.files.txt"
+
+python scripts/pride_files_to_download.py "$json" "{config.proteomics_file_categories}" > "$list"
+
+if [ -s "$list" ]; then
+    mkdir -p "$files_dir"
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        # Upstream PRIDEPY_DOWNLOADFILE: ext.args = '-p ftp'
+        pridepy download-file-by-name \\
+            -a "{sample}" \\
+            -f "$file" \\
+            -o "$files_dir" \\
+            -p ftp
+        # pridepy exits 0 even when the download fails, so fail explicitly
+        [ -s "$files_dir/$file" ] || { echo "ERROR: Downloaded file $file is empty" >&2; exit 1; }
+    done < "$list"
+fi
+rm -f "$list"
+"""
+retries = 2
+retry_delay = "10s"
+
+[rules.resources]
+threads = 1
+memory = "6G"
+time_limit = "4h"
+
+[rules.environment]
+# Upstream PRIDEPY_DOWNLOADFILE Wave image (pridepy 0.0.16)
+docker = "community.wave.seqera.io/library/pridepy:0.0.16--561de450e6cb976f"

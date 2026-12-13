@@ -1,0 +1,3 @@
+accession,name,sample
+SRR9984183,{run_accession}_{scientific_name},liver
+DRR028935,{run_accession}_day0,

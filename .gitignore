@@ -1,0 +1,10 @@
+.oxo-flow/
+results/
+results-*/
+__pycache__/
+*.pyc
+.id_*.txt
+.fetchngs/
+.pride_*.files.txt
+.fd_*
+.fdl_*
