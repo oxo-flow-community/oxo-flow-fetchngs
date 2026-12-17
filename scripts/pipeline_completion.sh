@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Completion notification for the PIPELINE_COMPLETION port
-# (nf-core/fetchngs 2.0.0 workflow.onComplete + workflow.onError -> the
-# [workflow] on_complete / on_error terminal hooks, engine >= 0.17.0):
+# (nf-core/fetchngs 2.0.0 workflow.onComplete + workflow.onError). The
+# [workflow] on_complete / on_error hooks are not declared because engine
+# 0.36 rejects workflow lifecycle hooks on the cluster path
+# (Traitome/oxo-flow#1599); this script is retained for when hooks are
+# supported and is covered by test/run.sh via direct invocation:
 #   - status        completed | failed
 #   - email         completion summary recipient (config.email)
 #   - email_on_fail failure summary recipient (config.email_on_fail)

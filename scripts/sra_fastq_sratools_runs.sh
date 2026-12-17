@@ -33,7 +33,7 @@ mkdir -p "$fastq_dir"
 
 # fasterq-dump runs from a per-run temp dir, so the prefetch path and the
 # output directory must be absolute before the subshell changes directory
-# (out_dir is relative in the Docker workdir).
+# (out_dir is relative in the container workdir).
 case "$sra_dir" in
     /*) ;;
     *) sra_dir="$PWD/$sra_dir" ;;
@@ -73,7 +73,7 @@ c_se=$(col_of single_end)
 
 # One row per run: fasterq-dump the prefetched record, compress with pigz.
 # fasterq-dump runs in a per-run temp dir so concurrent rule instances in
-# the shared docker workdir cannot cross-talk (pigz would otherwise glob
+# the shared container workdir cannot cross-talk (pigz would otherwise glob
 # another instance's fastq).
 tail -n +2 "$tsv" | while read -r line; do
     run_id=$(printf '%s' "$line" | cut -f "$c_id")

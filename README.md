@@ -62,7 +62,7 @@ cd oxo-flow-fetchngs
   both the input file and the matching group; a `--samples @sheet.tsv`
   override replaces the sample domain without editing either. Keep user-supplied paths you pass through
   `[config]` (`input`, `sample_names`, `dbgap_key`) inside the workflow
-  directory: the Docker backend mounts only the working directory. The
+  directory: the container backend binds only the working directory. The
   shipped fixture includes SRA ids plus `PXD000001` (its default `RAW` file
   is ~220 MB) so the PRIDE branch is visible in the default plan; use
   `--samples` or remove the PXD id for an SRA-only run.
@@ -91,11 +91,13 @@ cd oxo-flow-fetchngs
   PRIDE branch reaches `www.ebi.ac.uk` and `ftp.pride.ebi.ac.uk`;
   `--sample_names` with GSM rows or `geo_*` / `ncbi_*` fields also reaches
   NCBI E-utilities.
-- **Tools** — Docker containers with pinned images
+- **Tools** — Singularity/Apptainer containers with pinned images
   (`quay.io/biocontainers/...` and `community.wave.seqera.io/library/...`,
   identical to upstream), declared per rule in `main.oxoflow`
-  (`[rules.environment]`); Docker is required at runtime (no conda
-  environments are used).
+  (`[rules.environment]` with `singularity = "docker://..."`); Singularity
+  is required at runtime (no conda environments are used). On the engine's
+  cluster path the job runs `singularity exec <registry URI>`, so compute
+  nodes need registry access (Traitome/oxo-flow#1600).
 - **Disk** — `results/ngs/fastq/` grows with the downloaded FastQ files plus
   `md5/` checksums; the total depends on your input size.
   `results/ngs/metadata/` holds the raw/owned runinfo tables (and, for the
@@ -114,7 +116,7 @@ cd oxo-flow-fetchngs
 oxo-flow dry-run main.oxoflow
 # 4. run
 oxo-flow run main.oxoflow -j 8
-#    (keep out_dir inside the workflow directory: the Docker backend mounts
+#    (keep out_dir inside the workflow directory: the container backend binds
 #     only the working directory, so the default relative `results` works)
 # 5. run a subset
 oxo-flow run main.oxoflow -t combine_samplesheets --samples first:2
@@ -190,22 +192,25 @@ Configuration lives in the `[config]` block of `main.oxoflow`:
 
 ### Completion notifications
 
-The upstream `PIPELINE_COMPLETION` (nf-core `workflow.onComplete` +
-`workflow.onError`) is ported onto the engine's workflow-level terminal
-hooks `[workflow] on_complete` / `on_error` (engine >= 0.17.0 to fire;
-unknown `[workflow]` keys are ignored by older engines, so they no-op there).
-Both keys default empty (upstream's null params) — the hooks are no-ops
-unless configured:
+Upstream `PIPELINE_COMPLETION` (nf-core `workflow.onComplete` +
+`workflow.onError`) is implemented in `scripts/pipeline_completion.sh`, but
+the `[workflow] on_complete` / `on_error` hooks are **not declared**: engine
+0.36 rejects workflow lifecycle hooks on the cluster path
+(Traitome/oxo-flow#1599). The `email` / `email_on_fail` keys are retained for
+upstream parity and reserved for when hooks are available; both default
+empty (the upstream hooks are no-ops in the default configuration as well):
 
 - `email` — address the run-summary mail is sent to after a run without
-  failed rules (`sendmail -t` if available, else `mail`; if neither exists
-  the hook only warns — notifications never change the run status)
+  failed rules
 - `email_on_fail` — address mailed after a failed run; falls back to
   `email` when empty (nf-core behavior)
 
-The hooks run `scripts/pipeline_completion.sh` in the workflow root; the
-mail subject/body mirror the upstream summary (status + `{succeeded}` /
-`{failed}` / `{skipped}` counters + `results/` path). Upstream's
+No notification is sent by this port while the hooks remain undeclared
+(engine 0.36 rejects them on the cluster path; Traitome/oxo-flow#1599). The
+script keeps the upstream mail summary (status + `{succeeded}` /
+`{failed}` / `{skipped}` counters + `results/` path) and the
+`workflow.onError` troubleshooting line; `test/run.sh` checks its direct
+invocation contract. Upstream's
 `sraCurateSamplesheetWarn` end-of-run log note has no hook: the
 auto-created samplesheet should be curated manually (see Known limitations).
 
@@ -245,7 +250,7 @@ branches.
 | PRIDEPY_STREAMFILESMETADATA (2.0.0) | `pride_files_metadata` | pridepy 0.0.16 (`quay.io/biocontainers/pridepy:0.0.16--pyhdfd78af_0`) | One instance per `pride`-group id: `pridepy stream-files-metadata -a <PXD> -o <PXD>.files.json`, published under `proteomics/metadata/`. Fails explicitly on an empty file because pridepy exits 0 on request failures (upstream module guard); retries twice like the upstream `withName: 'PRIDEPY_.*'` block. Runs with `--skip_download` too. |
 | PRIDEPY_DOWNLOADFILE (2.0.0) | `pride_download` | pridepy 0.0.16 (`community.wave.seqera.io/library/pridepy:0.0.16--561de450e6cb976f`, the upstream Wave image) | One instance per `pride`-group id, skipped with `--skip_download`. `scripts/pride_files_to_download.py` ports `filesToDownload`/`categoryOf`: requested categories plus the SDRF (category `EXPERIMENTAL DESIGN`), warning for categories the project lacks; then `pridepy download-file-by-name -a <PXD> -f <file> -o proteomics/files/<PXD> -p ftp`, failing on empty files. Upstream retries network failures twice and caps PRIDE connections; the port keeps `retries = 2`. |
 | softwareVersionsToYAML + `versions.yml` | engine-native export: `oxo-flow report --versions-yml <file> main.oxoflow` | — | oxo-flow exports an nf-core-style `versions.yml` statically from the workflow declarations: one entry per rule (22 rules) with the pinned container image, or a `system` entry for host-tool gather rules. Deviation: a standalone CI-diff artifact, not a per-process runtime capture; the topic/plugin machinery has no oxo-flow equivalent. The collected file has no consumer in fetchngs itself. |
-| PIPELINE_COMPLETION | `[workflow] on_complete` + `on_error` hooks (`scripts/pipeline_completion.sh`) | sendmail / mail (host tools) | Ported onto the engine's workflow-level terminal hooks: `email` mails the completion summary, `email_on_fail` after a failed run (falling back to `email`). Both default empty, so the hooks no-op; the upstream `workflow.onError` troubleshooting line is echoed on the failed path. Hooks are best-effort and never change the run status. |
+| PIPELINE_COMPLETION | `scripts/pipeline_completion.sh` (upstream `workflow.onComplete` / `onError`) | sendmail / mail (host tools) | Script ported with the upstream summary and troubleshooting text. The `[workflow] on_complete` / `on_error` hooks are not declared because engine 0.36 rejects workflow lifecycle hooks on the cluster path (Traitome/oxo-flow#1599); `email` / `email_on_fail` default empty and are unavailable in cluster runs until hooks are supported. |
 | publishDir / `--publish_dir_mode` | n/a | — | oxo-flow has no publishDir; outputs are declared directly at their `ngs/…` and `proteomics/…` paths. |
 
 ## Changes since the 1.13.0 port
@@ -295,6 +300,16 @@ branches.
 
 ## Known limitations
 
+- Cluster runs: the workflow declares no `localrule = true` rules (the
+  engine's cluster path rejects local rules; every rule's inputs and outputs
+  live on the shared workdir) and does not wire the completion hooks
+  (Traitome/oxo-flow#1599). The metadata and download rules contact ENA,
+  NCBI, PRIDE and their FTP endpoints from the compute node at runtime; an
+  air-gapped cluster cannot run them without an engine local-rule/network
+  bridge. Containers are declared as `singularity = "docker://..."`; engine
+  0.36 executes that registry URI on the compute node
+  (Traitome/oxo-flow#1600), so compute nodes need registry access, a
+  pre-resolved local SIF path in a site-specific copy, or an engine fix.
 - The ids used for per-id expansion must be declared in the matching
   `[[sample_groups]]` source (`sra` / `pride`). `[config] input` is validated
   in full by `check_ids`, but the groups are the effective channel, so keep
@@ -367,7 +382,9 @@ unit tests (`test/test_scripts.py`, including the upstream 2.0.0
 workflow/metadata consistency checks, a dry-run matrix (default, PRIDE-only,
 `skip_download`, `sample_names`, mag/detaxizer/viralmetagenome, sratools,
 aspera, fastq-dl + extra args, sratools fallback), a debug-output wildcard
-check and the completion-hook contract.
+check, static guards for cluster-path compatibility (no `localrule = true`,
+no lifecycle/exec hooks, no `docker =` environment directives; Singularity
+environments in dry-run), and the completion-notification script contract.
 
 ## License
 

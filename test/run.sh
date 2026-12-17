@@ -8,6 +8,31 @@ OXO=${OXO:-oxo-flow}
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
 
+fail_if_match() {  # <pattern> <file>: fail when pattern is present
+    if grep -q -- "$1" "$2"; then
+        echo "unexpected match '$1' in $2" >&2
+        exit 1
+    fi
+}
+
+echo "==> no localrule = true (the slurm cluster path rejects local rules)"
+if grep -nE '^[[:space:]]*localrule[[:space:]]*=[[:space:]]*true' main.oxoflow; then
+    echo "localrule = true found; remove it so --profile slurm can run" >&2
+    exit 1
+fi
+
+echo "==> no lifecycle hooks (engine 0.36 rejects them on the cluster path, #1599)"
+if grep -nE '^[[:space:]]*(on_complete|on_error|on_success|on_failure|pre_exec)[[:space:]]*=' main.oxoflow; then
+    echo "lifecycle/exec hook found; remove it or wait for cluster hook support (Traitome/oxo-flow#1599)" >&2
+    exit 1
+fi
+
+echo "==> container environments use singularity (no docker directives)"
+if grep -nE '^[[:space:]]*docker[[:space:]]*=' main.oxoflow; then
+    echo "docker environment directive found; use singularity = \"docker://...\" for the cluster runtime" >&2
+    exit 1
+fi
+
 echo "==> validate"
 "$OXO" validate main.oxoflow
 
@@ -52,6 +77,8 @@ grep -q "results/ngs/fastq" "$tmpdir/dry-default.txt"
 grep -q "results/ngs/samplesheet/samplesheet.csv" "$tmpdir/dry-default.txt"
 grep -q ".fetchngs/sra_ids.txt" "$tmpdir/dry-default.txt"
 grep -q ".fetchngs/pride_ids.txt" "$tmpdir/dry-default.txt"
+grep -q "env=singularity" "$tmpdir/dry-default.txt"
+fail_if_match "env=docker" "$tmpdir/dry-default.txt"
 # upstream 2.0.0 routes link-less runs to sra-tools under every method: the
 # per-run fallback is on by default
 grep -q "sra_prefetch_fallback_sra_SRR9984183" "$tmpdir/dry-default.txt"
@@ -63,15 +90,15 @@ grep -q "sra_apply_ownership_sra_SRR9984183" "$tmpdir/dry-default.txt"
 echo "==> dry-run: PRIDE-only selection"
 "$OXO" dry-run main.oxoflow --samples PXD000001 > "$tmpdir/dry-pride.txt" 2>&1
 grep -q "pride_download_pride_PXD000001" "$tmpdir/dry-pride.txt"
-! grep -q "sra_fastq_ftp_sra_" "$tmpdir/dry-pride.txt"
+fail_if_match "sra_fastq_ftp_sra_" "$tmpdir/dry-pride.txt"
 
 echo "==> dry-run: --skip_download"
 "$OXO" dry-run main.oxoflow --skip_download true > "$tmpdir/dry-skip.txt" 2>&1
 grep -q "sra_to_samplesheet_sra_SRR9984183" "$tmpdir/dry-skip.txt"
 # upstream still fetches the PRIDE file list with --skip_download
 grep -q "pride_files_metadata_pride_PXD000001" "$tmpdir/dry-skip.txt"
-! grep -q "sra_fastq_ftp_sra_SRR9984183" "$tmpdir/dry-skip.txt"
-! grep -q "pride_download_pride" "$tmpdir/dry-skip.txt"
+fail_if_match "sra_fastq_ftp_sra_SRR9984183" "$tmpdir/dry-skip.txt"
+fail_if_match "pride_download_pride" "$tmpdir/dry-skip.txt"
 
 echo "==> dry-run: --sample_names"
 "$OXO" dry-run main.oxoflow --sample_names test/fixtures/sample_names.csv > "$tmpdir/dry-names.txt" 2>&1
@@ -96,7 +123,7 @@ grep -q -- "--protocol https" "$tmpdir/dry-fastqdl.txt"
 "$OXO" dry-run main.oxoflow --sra_tools_fallback true > "$tmpdir/dry-fallback.txt" 2>&1
 grep -q "sra_prefetch_fallback_sra_SRR9984183" "$tmpdir/dry-fallback.txt"
 "$OXO" dry-run main.oxoflow --sra_tools_fallback false > "$tmpdir/dry-nofallback.txt" 2>&1
-! grep -q "sra_prefetch_fallback_sra_SRR9984183" "$tmpdir/dry-nofallback.txt"
+fail_if_match "sra_prefetch_fallback_sra_SRR9984183" "$tmpdir/dry-nofallback.txt"
 
 echo "==> invalid options fail fast (aws excluded, unknown pipeline/category)"
 if "$OXO" dry-run main.oxoflow --download_method aws > "$tmpdir/aws.txt" 2>&1; then
@@ -127,7 +154,7 @@ if grep -qE '\{(sample|group|config)' "$tmpdir/debug.txt"; then
     exit 1
 fi
 
-echo "==> completion hooks (PIPELINE_COMPLETION port): empty config = no-op, exit 0"
+echo "==> completion notification script (PIPELINE_COMPLETION port): empty config = no-op, exit 0"
 # 7-arg contract: <status> <email> <email_on_fail> <succeeded> <failed>
 # <skipped> <out_dir>
 bash scripts/pipeline_completion.sh completed "" "" 1 0 0 results
