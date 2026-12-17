@@ -8,6 +8,18 @@ OXO=${OXO:-oxo-flow}
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
 
+echo "==> no localrule = true (the slurm cluster path rejects local rules)"
+if grep -nE '^[[:space:]]*localrule[[:space:]]*=[[:space:]]*true' main.oxoflow; then
+    echo "localrule = true found; remove it so --profile slurm can run" >&2
+    exit 1
+fi
+
+echo "==> no lifecycle hooks (engine 0.36 rejects them on the cluster path, #1599)"
+if grep -nE '^[[:space:]]*(on_complete|on_error|on_success|on_failure|pre_exec)[[:space:]]*=' main.oxoflow; then
+    echo "lifecycle/exec hook found; remove it or wait for cluster hook support (Traitome/oxo-flow#1599)" >&2
+    exit 1
+fi
+
 echo "==> validate"
 "$OXO" validate main.oxoflow
 
@@ -52,6 +64,7 @@ grep -q "results/ngs/fastq" "$tmpdir/dry-default.txt"
 grep -q "results/ngs/samplesheet/samplesheet.csv" "$tmpdir/dry-default.txt"
 grep -q ".fetchngs/sra_ids.txt" "$tmpdir/dry-default.txt"
 grep -q ".fetchngs/pride_ids.txt" "$tmpdir/dry-default.txt"
+grep -q "env=singularity" "$tmpdir/dry-default.txt"
 # upstream 2.0.0 routes link-less runs to sra-tools under every method: the
 # per-run fallback is on by default
 grep -q "sra_prefetch_fallback_sra_SRR9984183" "$tmpdir/dry-default.txt"
@@ -127,7 +140,7 @@ if grep -qE '\{(sample|group|config)' "$tmpdir/debug.txt"; then
     exit 1
 fi
 
-echo "==> completion hooks (PIPELINE_COMPLETION port): empty config = no-op, exit 0"
+echo "==> completion notification script (PIPELINE_COMPLETION port): empty config = no-op, exit 0"
 # 7-arg contract: <status> <email> <email_on_fail> <succeeded> <failed>
 # <skipped> <out_dir>
 bash scripts/pipeline_completion.sh completed "" "" 1 0 0 results

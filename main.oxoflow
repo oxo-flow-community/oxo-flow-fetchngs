@@ -41,26 +41,23 @@
 # metadata.json instead of silently dropping it.
 #
 # The nf-core boilerplate (versions.yml collection) stays excluded — see the
-# fidelity table in README.md. PIPELINE_COMPLETION is ported onto the
-# workflow-level terminal hooks below (engine >= 0.17.0; unknown [workflow]
-# keys on older engines are ignored). The hooks are best-effort and no-op by
-# default: they fire only when [config] email / email_on_fail are set.
+# fidelity table in README.md. The upstream PIPELINE_COMPLETION
+# (workflow.onComplete / workflow.onError) is implemented by
+# scripts/pipeline_completion.sh but is not wired as [workflow]
+# on_complete / on_error hooks: engine 0.36 rejects lifecycle hooks on the
+# cluster path (Traitome/oxo-flow#1599). Both notification keys default
+# empty, so the upstream hooks are no-ops in the default configuration.
+#
+# Cluster compatibility: rules carry no `localrule = true` (the cluster
+# path rejects local rules and every rule's inputs/outputs live on the
+# shared workdir), and container environments use Singularity directives
+# (`singularity = "docker://..."`).
 
 [workflow]
 name = "fetchngs"
 version = "2.0.0"
 description = "Fetch metadata and raw sequencing data from public databases (SRA/ENA/DDBJ/GEO/PRIDE) - oxo-flow port of nf-core/fetchngs"
 author = "oxo-flow-community"
-# nf-core PIPELINE_COMPLETION (workflow.onComplete / workflow.onError)
-# -> engine terminal hooks: on_complete fires once after a run with no failed
-# rules, on_error after a run with at least one failure (including
-# --keep-going runs). Both render {config.*} and the {succeeded}/{failed}/
-# {skipped} counters, run in the workflow root with the workflow shell_prelude,
-# and never change the run status (best-effort). scripts/pipeline_completion.sh
-# does the guarded sendmail/mail work, echoes the upstream onError
-# troubleshooting note on failed runs, and always exits 0.
-on_complete = 'bash scripts/pipeline_completion.sh completed "{config.email}" "{config.email_on_fail}" {succeeded} {failed} {skipped} {config.out_dir}'
-on_error = 'bash scripts/pipeline_completion.sh failed "{config.email}" "{config.email_on_fail}" {succeeded} {failed} {skipped} {config.out_dir}'
 
 [config]
 # File containing SRA/ENA/GEO/DDBJ/PRIDE identifiers, one per line (upstream
@@ -125,9 +122,13 @@ sample_mapping_fields = "experiment_accession,run_accession,sample_accession,exp
 #                    on the host) after a run without failed rules
 #   - email_on_fail  address mailed after a failed run; falls back to `email`
 #                    when empty
-# These drive the [workflow] on_complete / on_error hooks above (engine >=
-# 0.17.0). With both empty (the default) both hooks are no-ops, matching
-# upstream's null params; older engines ignore the [workflow] keys entirely.
+# The workflow-level terminal hooks are not declared: engine 0.36 rejects
+# lifecycle hooks on the cluster path (Traitome/oxo-flow#1599). The keys are
+# retained for upstream parity and reserved for when hooks are supported;
+# with both empty (the default) the upstream hooks are no-ops anyway.
+# Because hooks are currently unwired, no notification is sent by any run;
+# scripts/pipeline_completion.sh implements the notification logic and
+# remains covered by test/run.sh for direct invocation.
 email = ""
 email_on_fail = ""
 # PRIDE file categories to download (upstream --proteomics_file_categories).
@@ -298,7 +299,7 @@ threads = 1
 memory = "1G"
 
 [rules.environment]
-docker = "quay.io/biocontainers/python:3.13.7"
+singularity = "docker://quay.io/biocontainers/python:3.13.7"
 
 # ---------------------------------------------------------------------------
 # Metadata fetch (upstream SRA_IDS_TO_RUNINFO)
@@ -314,7 +315,7 @@ output = ["{config.out_dir}/ngs/metadata/{sample}.runinfo.tsv"]
 when = 'wildcard.group == "sra"'
 shell = """
 set -eu
-# Per-sample temp file: the docker workdir is shared across concurrent
+# Per-sample temp file: the container workdir is shared across concurrent
 # rules, and a fixed `id.txt` let parallel id rules clobber each other
 # (live: all three runinfo tsvs held the same id's row).
 id_file=".id_{sample}.txt"
@@ -341,7 +342,7 @@ time_limit = "4h"
 [rules.environment]
 # Upstream 2.0.0 SRA_IDS_TO_RUNINFO: Python 3.13.7 (the 3.9 image's cgi
 # module is gone)
-docker = "quay.io/biocontainers/python:3.13.7"
+singularity = "docker://quay.io/biocontainers/python:3.13.7"
 
 # ---------------------------------------------------------------------------
 # Parse run info, create file with FTP links (upstream SRA_RUNINFO_TO_FTP)
@@ -360,7 +361,7 @@ memory = "6G"
 time_limit = "4h"
 
 [rules.environment]
-docker = "quay.io/biocontainers/python:3.9--1"
+singularity = "docker://quay.io/biocontainers/python:3.9--1"
 
 # ---------------------------------------------------------------------------
 # Run ownership / duplicate collapsing (upstream `.unique()` on the resolved
@@ -381,14 +382,13 @@ output = [".fetchngs/run_owner.tsv"]
 when = 'wc_lines(".fetchngs/sra_ids.txt") > 0'
 shell = "python scripts/run_ownership.py \"{input}\" \"{config.out_dir}/ngs/metadata\" \"{output[0]}\""
 retries = 1
-localrule = true
 
 [rules.resources]
 threads = 1
 memory = "100M"
 
 [rules.environment]
-docker = "quay.io/biocontainers/python:3.9--1"
+singularity = "docker://quay.io/biocontainers/python:3.9--1"
 
 [[rules]]
 name = "sra_apply_ownership"
@@ -401,14 +401,13 @@ output = ["{config.out_dir}/ngs/metadata/{sample}.runinfo_owned.tsv"]
 when = 'wildcard.group == "sra"'
 shell = "python scripts/apply_ownership.py \"{input[0]}\" \"{sample}\" \"{input[1]}\" \"{output[0]}\""
 retries = 1
-localrule = true
 
 [rules.resources]
 threads = 1
 memory = "100M"
 
 [rules.environment]
-docker = "quay.io/biocontainers/python:3.9--1"
+singularity = "docker://quay.io/biocontainers/python:3.9--1"
 
 # ---------------------------------------------------------------------------
 # --sample_names: names, NCBI GEO lookup and report (upstream
@@ -446,7 +445,6 @@ python scripts/sample_names.py \
     "${runinfo[@]}"
 """
 retries = 2
-localrule = true
 
 [rules.resources]
 threads = 1
@@ -454,7 +452,7 @@ memory = "6G"
 time_limit = "4h"
 
 [rules.environment]
-docker = "quay.io/biocontainers/python:3.13.7"
+singularity = "docker://quay.io/biocontainers/python:3.13.7"
 
 # ---------------------------------------------------------------------------
 # FastQ download via FTP (upstream SRA_FASTQ_FTP, download_method = 'ftp')
@@ -547,7 +545,7 @@ time_limit = "4h"
 [rules.environment]
 # Seqera Wave image bundling gzip 1.14 + wget 1.25.0 (DNS-resolution fix);
 # md5sum comes from the image's coreutils, as before.
-docker = "community.wave.seqera.io/library/gzip_wget:041a8ba200c3fa3f"
+singularity = "docker://community.wave.seqera.io/library/gzip_wget:041a8ba200c3fa3f"
 
 # ---------------------------------------------------------------------------
 # SRA-tools download path (upstream CUSTOM_SRATOOLSNCBISETTINGS +
@@ -639,7 +637,7 @@ time_limit = "4h"
 
 [rules.environment]
 # Upstream 2.0.0 SRATOOLS_PREFETCH Wave image: sra-tools 3.2.1 + curl 8.14.1
-docker = "community.wave.seqera.io/library/sra-tools_curl:c1e36977de327cd2"
+singularity = "docker://community.wave.seqera.io/library/sra-tools_curl:c1e36977de327cd2"
 
 # ---------------------------------------------------------------------------
 # fasterq-dump + pigz (upstream SRATOOLS_FASTERQDUMP, download_method =
@@ -654,7 +652,7 @@ docker = "community.wave.seqera.io/library/sra-tools_curl:c1e36977de327cd2"
 # the '.'-in-path bug (ncbi/sra-tools#865) — then pigz. Files land in
 # ngs/fastq/ and the samplesheet references the actual per-branch file names
 # (see sra_to_samplesheet). fasterq-dump runs in a per-run temp dir so
-# concurrent rule instances in the shared docker workdir cannot cross-talk.
+# concurrent rule instances in the shared container workdir cannot cross-talk.
 # Same no-outputs convention as sra_fastq_ftp: the produced file set is
 # data-dependent.
 # ---------------------------------------------------------------------------
@@ -675,7 +673,7 @@ mkdir -p "$fastq_dir"
 
 # fasterq-dump runs from a per-run temp dir, so the prefetch path and the
 # output directory must be absolute before the subshell changes directory
-# (out_dir is relative in the Docker workdir).
+# (out_dir is relative in the container workdir).
 case "$sra_dir" in
     /*) ;;
     *) sra_dir="$PWD/$sra_dir" ;;
@@ -743,7 +741,7 @@ time_limit = "4h"
 
 [rules.environment]
 # Upstream 2.0.0 Seqera Wave image: sra-tools 3.2.1 + pigz 2.8
-docker = "community.wave.seqera.io/library/sra-tools_pigz:dd7a0b6dd85ec25a"
+singularity = "docker://community.wave.seqera.io/library/sra-tools_pigz:dd7a0b6dd85ec25a"
 
 # ---------------------------------------------------------------------------
 # fastq-dl download path (upstream FASTQDL module, download_method =
@@ -835,7 +833,7 @@ time_limit = "4h"
 
 [rules.environment]
 # Upstream 2.0.0 FASTQDL pin (nf-core module update, fastq-dl 4.0.1)
-docker = "community.wave.seqera.io/library/fastq-dl:4.0.1--0758300a069ba945"
+singularity = "docker://community.wave.seqera.io/library/fastq-dl:4.0.1--0758300a069ba945"
 
 # ---------------------------------------------------------------------------
 # Per-run sra-tools fallback (upstream SRA workflow `branch`, download_method
@@ -875,7 +873,7 @@ memory = "2G"
 time_limit = "4h"
 
 [rules.environment]
-docker = "community.wave.seqera.io/library/sra-tools_curl:c1e36977de327cd2"
+singularity = "docker://community.wave.seqera.io/library/sra-tools_curl:c1e36977de327cd2"
 
 [[rules]]
 name = "sra_fastq_sratools_fallback"
@@ -893,7 +891,7 @@ memory = "8G"
 time_limit = "4h"
 
 [rules.environment]
-docker = "community.wave.seqera.io/library/sra-tools_pigz:dd7a0b6dd85ec25a"
+singularity = "docker://community.wave.seqera.io/library/sra-tools_pigz:dd7a0b6dd85ec25a"
 
 # ---------------------------------------------------------------------------
 # dbGaP branch (upstream --dbgap_key, download_method = 'sratools' +
@@ -923,7 +921,7 @@ memory = "2G"
 time_limit = "4h"
 
 [rules.environment]
-docker = "community.wave.seqera.io/library/sra-tools_curl:c1e36977de327cd2"
+singularity = "docker://community.wave.seqera.io/library/sra-tools_curl:c1e36977de327cd2"
 
 [[rules]]
 name = "sra_fastq_sratools_dbgap"
@@ -941,7 +939,7 @@ memory = "8G"
 time_limit = "4h"
 
 [rules.environment]
-docker = "community.wave.seqera.io/library/sra-tools_pigz:dd7a0b6dd85ec25a"
+singularity = "docker://community.wave.seqera.io/library/sra-tools_pigz:dd7a0b6dd85ec25a"
 
 # ---------------------------------------------------------------------------
 # Aspera download path (upstream ASPERA_CLI, download_method = 'aspera')
@@ -1058,7 +1056,7 @@ time_limit = "4h"
 # Upstream 2.0.0 aspera-cli pin (bioconda::aspera-cli=4.28.0). ascp itself
 # arrives at runtime via the script header above — the image only carries the
 # ascli bootstrapper.
-docker = "quay.io/biocontainers/aspera-cli:4.28.0--hdfd78af_0"
+singularity = "docker://quay.io/biocontainers/aspera-cli:4.28.0--hdfd78af_0"
 
 # ---------------------------------------------------------------------------
 # Per-run FTP fallback for the aspera method (upstream SRA workflow
@@ -1089,7 +1087,7 @@ time_limit = "4h"
 
 [rules.environment]
 # Same Seqera Wave gzip+wget image as sra_fastq_ftp
-docker = "community.wave.seqera.io/library/gzip_wget:041a8ba200c3fa3f"
+singularity = "docker://community.wave.seqera.io/library/gzip_wget:041a8ba200c3fa3f"
 
 # ---------------------------------------------------------------------------
 # Auto-create samplesheet + id mappings (upstream SRA_TO_SAMPLESHEET in
@@ -1126,14 +1124,13 @@ depends_on = [
 ]
 when = 'wildcard.group == "sra"'
 shell = "python scripts/sra_to_samplesheet.py \"{input}\" \"{output[0]}\" \"{output[1]}\" \"{config.out_dir}\" \"{config.nf_core_pipeline}\" \"{config.nf_core_rnaseq_strandedness}\" \"{config.sample_mapping_fields}\" \"{config.download_method}\" \"{config.out_dir}/ngs/metadata/sample_names.tsv\" \"{config.skip_download}\""
-localrule = true
 
 [rules.resources]
 threads = 1
 memory = "100M"
 
 [rules.environment]
-docker = "quay.io/biocontainers/python:3.9--1"
+singularity = "docker://quay.io/biocontainers/python:3.9--1"
 
 # ---------------------------------------------------------------------------
 # Merge per-id samplesheets into the final samplesheet
@@ -1238,7 +1235,7 @@ memory = "6G"
 time_limit = "4h"
 
 [rules.environment]
-docker = "quay.io/biocontainers/python:3.9--1"
+singularity = "docker://quay.io/biocontainers/python:3.9--1"
 
 # ---------------------------------------------------------------------------
 # PRIDE fetch (upstream PRIDE_FETCH: PRIDEPY_STREAMFILESMETADATA +
@@ -1282,7 +1279,7 @@ memory = "6G"
 time_limit = "4h"
 
 [rules.environment]
-docker = "quay.io/biocontainers/pridepy:0.0.16--pyhdfd78af_0"
+singularity = "docker://quay.io/biocontainers/pridepy:0.0.16--pyhdfd78af_0"
 
 [[rules]]
 name = "pride_download"
@@ -1326,4 +1323,4 @@ time_limit = "4h"
 
 [rules.environment]
 # Upstream PRIDEPY_DOWNLOADFILE Wave image (pridepy 0.0.16)
-docker = "community.wave.seqera.io/library/pridepy:0.0.16--561de450e6cb976f"
+singularity = "docker://community.wave.seqera.io/library/pridepy:0.0.16--561de450e6cb976f"
