@@ -8,6 +8,13 @@ OXO=${OXO:-oxo-flow}
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
 
+fail_if_match() {  # <pattern> <file>: fail when pattern is present
+    if grep -q -- "$1" "$2"; then
+        echo "unexpected match '$1' in $2" >&2
+        exit 1
+    fi
+}
+
 echo "==> no localrule = true (the slurm cluster path rejects local rules)"
 if grep -nE '^[[:space:]]*localrule[[:space:]]*=[[:space:]]*true' main.oxoflow; then
     echo "localrule = true found; remove it so --profile slurm can run" >&2
@@ -71,7 +78,7 @@ grep -q "results/ngs/samplesheet/samplesheet.csv" "$tmpdir/dry-default.txt"
 grep -q ".fetchngs/sra_ids.txt" "$tmpdir/dry-default.txt"
 grep -q ".fetchngs/pride_ids.txt" "$tmpdir/dry-default.txt"
 grep -q "env=singularity" "$tmpdir/dry-default.txt"
-! grep -q "env=docker" "$tmpdir/dry-default.txt"
+fail_if_match "env=docker" "$tmpdir/dry-default.txt"
 # upstream 2.0.0 routes link-less runs to sra-tools under every method: the
 # per-run fallback is on by default
 grep -q "sra_prefetch_fallback_sra_SRR9984183" "$tmpdir/dry-default.txt"
@@ -83,15 +90,15 @@ grep -q "sra_apply_ownership_sra_SRR9984183" "$tmpdir/dry-default.txt"
 echo "==> dry-run: PRIDE-only selection"
 "$OXO" dry-run main.oxoflow --samples PXD000001 > "$tmpdir/dry-pride.txt" 2>&1
 grep -q "pride_download_pride_PXD000001" "$tmpdir/dry-pride.txt"
-! grep -q "sra_fastq_ftp_sra_" "$tmpdir/dry-pride.txt"
+fail_if_match "sra_fastq_ftp_sra_" "$tmpdir/dry-pride.txt"
 
 echo "==> dry-run: --skip_download"
 "$OXO" dry-run main.oxoflow --skip_download true > "$tmpdir/dry-skip.txt" 2>&1
 grep -q "sra_to_samplesheet_sra_SRR9984183" "$tmpdir/dry-skip.txt"
 # upstream still fetches the PRIDE file list with --skip_download
 grep -q "pride_files_metadata_pride_PXD000001" "$tmpdir/dry-skip.txt"
-! grep -q "sra_fastq_ftp_sra_SRR9984183" "$tmpdir/dry-skip.txt"
-! grep -q "pride_download_pride" "$tmpdir/dry-skip.txt"
+fail_if_match "sra_fastq_ftp_sra_SRR9984183" "$tmpdir/dry-skip.txt"
+fail_if_match "pride_download_pride" "$tmpdir/dry-skip.txt"
 
 echo "==> dry-run: --sample_names"
 "$OXO" dry-run main.oxoflow --sample_names test/fixtures/sample_names.csv > "$tmpdir/dry-names.txt" 2>&1
@@ -116,7 +123,7 @@ grep -q -- "--protocol https" "$tmpdir/dry-fastqdl.txt"
 "$OXO" dry-run main.oxoflow --sra_tools_fallback true > "$tmpdir/dry-fallback.txt" 2>&1
 grep -q "sra_prefetch_fallback_sra_SRR9984183" "$tmpdir/dry-fallback.txt"
 "$OXO" dry-run main.oxoflow --sra_tools_fallback false > "$tmpdir/dry-nofallback.txt" 2>&1
-! grep -q "sra_prefetch_fallback_sra_SRR9984183" "$tmpdir/dry-nofallback.txt"
+fail_if_match "sra_prefetch_fallback_sra_SRR9984183" "$tmpdir/dry-nofallback.txt"
 
 echo "==> invalid options fail fast (aws excluded, unknown pipeline/category)"
 if "$OXO" dry-run main.oxoflow --download_method aws > "$tmpdir/aws.txt" 2>&1; then
