@@ -382,9 +382,9 @@ unit tests (`test/test_scripts.py`, including the upstream 2.0.0
 workflow/metadata consistency checks, a dry-run matrix (default, PRIDE-only,
 `skip_download`, `sample_names`, mag/detaxizer/viralmetagenome, sratools,
 aspera, fastq-dl + extra args, sratools fallback), a debug-output wildcard
-check, static guards for cluster-path compatibility (no `localrule = true`
-or lifecycle/exec hooks; Singularity environments), and the
-completion-notification script contract.
+check, static guards for cluster-path compatibility (no `localrule = true`,
+no lifecycle/exec hooks, no `docker =` environment directives; Singularity
+environments in dry-run), and the completion-notification script contract.
 
 ## License
 

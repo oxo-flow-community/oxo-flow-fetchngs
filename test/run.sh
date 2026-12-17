@@ -20,6 +20,12 @@ if grep -nE '^[[:space:]]*(on_complete|on_error|on_success|on_failure|pre_exec)[
     exit 1
 fi
 
+echo "==> container environments use singularity (no docker directives)"
+if grep -nE '^[[:space:]]*docker[[:space:]]*=' main.oxoflow; then
+    echo "docker environment directive found; use singularity = \"docker://...\" for the cluster runtime" >&2
+    exit 1
+fi
+
 echo "==> validate"
 "$OXO" validate main.oxoflow
 
@@ -65,6 +71,7 @@ grep -q "results/ngs/samplesheet/samplesheet.csv" "$tmpdir/dry-default.txt"
 grep -q ".fetchngs/sra_ids.txt" "$tmpdir/dry-default.txt"
 grep -q ".fetchngs/pride_ids.txt" "$tmpdir/dry-default.txt"
 grep -q "env=singularity" "$tmpdir/dry-default.txt"
+! grep -q "env=docker" "$tmpdir/dry-default.txt"
 # upstream 2.0.0 routes link-less runs to sra-tools under every method: the
 # per-run fallback is on by default
 grep -q "sra_prefetch_fallback_sra_SRR9984183" "$tmpdir/dry-default.txt"

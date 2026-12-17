@@ -19,7 +19,7 @@ jobs:
       - name: Install oxo-flow (pinned release tarball)
         # Determinism: pin the engine instead of floating releases/latest.
         # v0.35.0 is the release this workflow's gates (validate / lint /
-        # dry-run matrix / debug / unit tests + the completion-hook check) are
+        # dry-run matrix / debug / unit tests + the completion-notification script check) are
         # demonstrated green on. Do not float again casually: a floating
         # engine silently re-bases what "green" means. If a future engine
         # release rejects this workflow, pin the last release with green CI
