@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""Executed offline branch tests for the download rules.
+
+The real expanded rule shells (from `oxo-flow debug`) run against
+deterministic fixtures with stubbed network tools; assertions check numeric
+content, file names, argument vectors, rerun/idempotency and failure
+branches. No network or conda environment is used.
+"""
+import os
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import port_testlib as T  # noqa: E402
+
+WGET_STUB = r'''
+import json, os, sys
+argv = sys.argv[1:]
+with open(os.environ['STUB_LOG'], 'a', encoding='utf-8') as fh:
+    fh.write(json.dumps({'tool': 'wget', 'argv': argv}) + '\n')
+if os.environ.get('WGET_FAIL') == '1':
+    sys.exit(1)
+out = url = None
+i = 0
+while i < len(argv):
+    a = argv[i]
+    if a == '-O':
+        out = argv[i + 1]; i += 2; continue
+    if a in ('-t', '-w', '-T'):
+        i += 2; continue
+    if a.startswith('-'):
+        i += 1; continue
+    url = a; i += 1
+if out and url:
+    base = url.rstrip('/').split('/')[-1]
+    with open(out, 'wb') as fh:
+        fh.write(('PAYLOAD:' + base + '\n').encode())
+'''
+
+PREFETCH_STUB = r'''
+import json, os, sys
+argv = sys.argv[1:]
+with open(os.environ['STUB_LOG'], 'a', encoding='utf-8') as fh:
+    fh.write(json.dumps({'tool': 'prefetch', 'argv': argv, 'cwd': os.getcwd()}) + '\n')
+if os.environ.get('PREFETCH_FAIL') == '1':
+    sys.exit(1)
+run = argv[-1]
+os.makedirs(run, exist_ok=True)
+with open(os.path.join(run, run + '.sra'), 'wb') as fh:
+    fh.write(b'SRA-DATA')
+'''
+
+VDB_VALIDATE_STUB = r'''
+import json, os, sys
+with open(os.environ['STUB_LOG'], 'a', encoding='utf-8') as fh:
+    fh.write(json.dumps({'tool': 'vdb-validate', 'argv': sys.argv[1:]}) + '\n')
+if os.environ.get('VDB_VALIDATE_FAIL') == '1':
+    sys.exit(1)
+print(os.environ.get('VDB_OUTPUT', 'checksums missing'))
+'''
+
+CURL_STUB = r'''
+import json, os, sys
+with open(os.environ['STUB_LOG'], 'a', encoding='utf-8') as fh:
+    fh.write(json.dumps({'tool': 'curl', 'argv': sys.argv[1:]}) + '\n')
+print(os.environ.get('VALID_MD5', '0' * 32))
+'''
+
+VDB_CONFIG_STUB = r'''
+import json, os, sys
+with open(os.environ['STUB_LOG'], 'a', encoding='utf-8') as fh:
+    fh.write(json.dumps({'tool': 'vdb-config', 'argv': sys.argv[1:]}) + '\n')
+sys.exit(1)
+'''
+
+SLEEP_STUB = r'''
+import json, os, sys
+with open(os.environ['STUB_LOG'], 'a', encoding='utf-8') as fh:
+    fh.write(json.dumps({'tool': 'sleep', 'argv': sys.argv[1:]}) + '\n')
+sys.exit(0)
+'''
+
+FASTERQ_STUB = r'''
+import json, os, sys
+argv = sys.argv[1:]
+with open(os.environ['STUB_LOG'], 'a', encoding='utf-8') as fh:
+    fh.write(json.dumps({'tool': 'fasterq-dump', 'argv': argv, 'cwd': os.getcwd()}) + '\n')
+out = None
+for i, a in enumerate(argv):
+    if a == '--outfile':
+        out = argv[i + 1]
+sra = argv[-1]
+run = os.path.basename(sra.rstrip('/'))
+prefix = out[:-len('.fastq')] if out.endswith('.fastq') else out
+data = b'@read\nACGT\n+\nIIII\n'
+with open(out, 'wb') as fh:
+    fh.write(data)
+if run not in os.environ.get('SINGLE_RUNS', '').split(','):
+    for suffix in ('_1.fastq', '_2.fastq'):
+        with open(prefix + suffix, 'wb') as fh:
+            fh.write(data)
+'''
+
+PIGZ_STUB = r'''
+import gzip, json, os, sys
+argv = sys.argv[1:]
+with open(os.environ['STUB_LOG'], 'a', encoding='utf-8') as fh:
+    fh.write(json.dumps({'tool': 'pigz', 'argv': argv}) + '\n')
+for a in argv:
+    if a.startswith('-') or a.isdigit() or not os.path.isfile(a):
+        continue
+    with open(a, 'rb') as fh:
+        data = fh.read()
+    with open(a + '.gz', 'wb') as fh:
+        fh.write(gzip.compress(data, mtime=0))
+    os.remove(a)
+'''
+
+
+class FtpBranchTest(unittest.TestCase):
+    def write_fixture(self, tmp, rows, sample="SRR9984183"):
+        header = ["id", "run_accession", "fastq_1", "fastq_2", "md5_1", "md5_2", "single_end"]
+        T.write_runinfo_owned(tmp, sample, rows, header)
+
+    def test_ftp_download_verify_rerun_and_failure(self):
+        cmds = T.debug_commands()
+        cmd = cmds["sra_fastq_ftp_sra_SRR9984183"]
+        self.assertIn("wget -t 5 -nv -w 5 --random-wait -c -T 60", cmd)
+        url1, url2 = "ftp://example/SRR1_1.fastq.gz", "ftp://example/SRR1_2.fastq.gz"
+        url3 = "ftp://example/SRR2.fastq.gz"
+        rows = [
+            T.download_row(
+                id="SRX1_SRR1", run_accession="SRR1",
+                fastq_1=url1, fastq_2=url2,
+                md5_1=T.md5_hex(T.payload_for(url1)),
+                md5_2=T.md5_hex(T.payload_for(url2)), single_end="false",
+            ),
+            T.download_row(
+                id="SRX2_SRR2", run_accession="SRR2",
+                fastq_1=url3, md5_1=T.md5_hex(T.payload_for(url3)), single_end="true",
+            ),
+            T.download_row(id="SRX3_SRR3", run_accession="SRR3", single_end="false"),
+        ]
+        with T.test_workdir() as tmp:
+            T.write_stub(tmp / "bin", "wget", WGET_STUB)
+            self.write_fixture(tmp, rows)
+            result = T.run_rule(tmp, cmd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            fastq = tmp / "results" / "ngs" / "fastq"
+            expected = {
+                "SRX1_SRR1_1.fastq.gz": T.payload_for(url1),
+                "SRX1_SRR1_2.fastq.gz": T.payload_for(url2),
+                "SRX2_SRR2.fastq.gz": T.payload_for(url3),
+            }
+            self.assertEqual(sorted(p.name for p in fastq.glob("*.fastq.gz")), sorted(expected))
+            for name, payload in expected.items():
+                self.assertEqual((fastq / name).read_bytes(), payload)
+            md5_files = sorted(p.name for p in (fastq / "md5").glob("*.md5"))
+            self.assertEqual(len(md5_files), 3)
+            calls = T.read_calls(tmp, "wget")
+            self.assertEqual(len(calls), 3)
+            self.assertTrue(any("SRR3" in line for line in result.stderr.splitlines())
+                            or "no FTP link" in result.stderr)
+
+            # Rerun with valid files: no wget call (verified md5 reuse).
+            T.clear_calls(tmp)
+            result = T.run_rule(tmp, cmd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(T.read_calls(tmp, "wget"), [])
+
+            # Corrupt one file: only that file is re-downloaded and repaired.
+            (fastq / "SRX1_SRR1_1.fastq.gz").write_bytes(b"corrupt")
+            T.clear_calls(tmp)
+            result = T.run_rule(tmp, cmd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = T.read_calls(tmp, "wget")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual((fastq / "SRX1_SRR1_1.fastq.gz").read_bytes(), expected["SRX1_SRR1_1.fastq.gz"])
+
+        # Failure branch: md5 mismatch fails the rule (no fake green).
+        bad = [
+            T.download_row(
+                id="SRX1_SRR1", run_accession="SRR1", fastq_1=url1,
+                md5_1="0" * 32, single_end="true",
+            )
+        ]
+        with T.test_workdir() as tmp:
+            T.write_stub(tmp / "bin", "wget", WGET_STUB)
+            self.write_fixture(tmp, bad)
+            result = T.run_rule(tmp, cmd)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("FAILED", result.stdout + result.stderr)
+
+        # Failure branch: wget exit status propagates (fail-closed).
+        good = [
+            T.download_row(
+                id="SRX1_SRR1", run_accession="SRR1", fastq_1=url1,
+                md5_1=T.md5_hex(T.payload_for(url1)), single_end="true",
+            )
+        ]
+        with T.test_workdir() as tmp:
+            T.write_stub(tmp / "bin", "wget", WGET_STUB)
+            self.write_fixture(tmp, good)
+            result = T.run_rule(tmp, cmd, {"WGET_FAIL": "1"})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((tmp / "results" / "ngs" / "fastq" / "SRX1_SRR1.fastq.gz").exists())
+
+    def test_ftp_aspera_fallback_partitions_rows_and_uses_sample_names(self):
+        cmds = T.debug_commands(T.EDITS_ASPERA)
+        cmd = cmds["sra_fastq_ftp_aspera_fallback_sra_SRR9984183"]
+        url1, url2 = "ftp://example/SRR2_1.fastq.gz", "ftp://example/SRR2_2.fastq.gz"
+        rows = [
+            T.download_row(
+                id="SRX1_SRR1", run_accession="SRR1",
+                fastq_1="ftp://example/SRR1_1.fastq.gz",
+                fastq_aspera="fasp.example:/v/SRR1_1.fastq.gz;fasp.example:/v/SRR1_2.fastq.gz",
+                single_end="false",
+            ),
+            T.download_row(
+                id="SRX2_SRR2", run_accession="SRR2",
+                fastq_1=url1, fastq_2=url2,
+                md5_1=T.md5_hex(T.payload_for(url1)),
+                md5_2=T.md5_hex(T.payload_for(url2)),
+                single_end="false",
+            ),
+            T.download_row(
+                id="SRX3_SRR3", run_accession="SRR3",
+                fastq_1="", fastq_aspera="", single_end="true",
+            ),
+        ]
+        with T.test_workdir() as tmp:
+            T.write_stub(tmp / "bin", "wget", WGET_STUB)
+            T.write_tsv(
+                tmp / "results" / "ngs" / "metadata" / "sample_names.tsv",
+                [{"run_accession": "SRR2", "sample_name": "CUSTOM2", "sample_label": "liver"}],
+                ["run_accession", "sample_name", "sample_label"],
+            )
+            T.write_runinfo_owned(tmp, "SRR9984183", rows, T.DOWNLOAD_HEADER)
+            result = T.run_rule(tmp, cmd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            fastq = tmp / "results" / "ngs" / "fastq"
+            self.assertEqual(
+                sorted(p.name for p in fastq.glob("*.fastq.gz")),
+                ["CUSTOM2_1.fastq.gz", "CUSTOM2_2.fastq.gz"],
+            )
+            self.assertEqual(len(T.read_calls(tmp, "wget")), 2)
+            self.assertEqual((fastq / "CUSTOM2_1.fastq.gz").read_bytes(), T.payload_for(url1))
+
+
+class PrefetchBranchTest(unittest.TestCase):
+    def install_stubs(self, tmp):
+        for name, body in (
+            ("prefetch", PREFETCH_STUB), ("vdb-validate", VDB_VALIDATE_STUB),
+            ("curl", CURL_STUB), ("vdb-config", VDB_CONFIG_STUB), ("sleep", SLEEP_STUB),
+        ):
+            T.write_stub(tmp / "bin", name, body)
+
+    def write_rows(self, tmp):
+        rows = [
+            T.download_row(id="SRX1_SRR1", run_accession="SRR1", fastq_1="", fastq_aspera=""),
+            T.download_row(
+                id="SRX2_SRR2", run_accession="SRR2",
+                fastq_1="ftp://example/SRR2.fastq.gz", single_end="true",
+            ),
+        ]
+        header = ["id", "run_accession", "fastq_1", "fastq_2", "fastq_aspera", "single_end"]
+        T.write_runinfo_owned(tmp, "SRR9984183", rows, header)
+
+    def test_sratools_prefetch_all_rows_and_validate(self):
+        cmds = T.debug_commands(T.EDITS_SRATOOLS)
+        cmd = cmds["sra_prefetch_sra_SRR9984183"]
+        valid = T.md5_hex(b"SRA-DATA")
+        with T.test_workdir() as tmp:
+            self.install_stubs(tmp)
+            self.write_rows(tmp)
+            result = T.run_rule(tmp, cmd, {"VALID_MD5": valid})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            prefetch = T.read_calls(tmp, "prefetch")
+            self.assertEqual(len(prefetch), 2)
+            self.assertEqual(sorted(c["argv"][-1] for c in prefetch), ["SRR1", "SRR2"])
+            self.assertEqual(len(T.read_calls(tmp, "vdb-validate")), 2)
+            self.assertEqual(len(T.read_calls(tmp, "curl")), 2)
+            self.assertTrue((tmp / "results" / "ngs" / "sra" / "SRR9984183" / "SRR1" / "SRR1.sra").is_file())
+            settings = tmp / "results" / "ngs" / "custom" / "user-settings.mkfg"
+            self.assertTrue(settings.is_file())
+            content = settings.read_text()
+            self.assertIn('/LIBS/GUID = "', content)
+            self.assertIn('report_instance_identity = "true"', content)
+            self.assertIn("5 1 100", result.stdout)
+
+    def test_fallback_prefetch_filters_linked_rows_and_reports_md5_mismatch(self):
+        cmds = T.debug_commands()
+        cmd = cmds["sra_prefetch_fallback_sra_SRR9984183"]
+        valid = T.md5_hex(b"SRA-DATA")
+        with T.test_workdir() as tmp:
+            self.install_stubs(tmp)
+            self.write_rows(tmp)
+            result = T.run_rule(tmp, cmd, {"VALID_MD5": valid})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            prefetch = T.read_calls(tmp, "prefetch")
+            self.assertEqual([c["argv"][-1] for c in prefetch], ["SRR1"])
+            sra_dir = tmp / "results" / "ngs" / "sra" / "SRR9984183"
+            self.assertEqual(sorted(p.name for p in sra_dir.iterdir() if p.is_dir()), ["SRR1"])
+
+        # Checksum-mismatch branch: locate md5 does not contain the local md5.
+        with T.test_workdir() as tmp:
+            self.install_stubs(tmp)
+            self.write_rows(tmp)
+            result = T.run_rule(tmp, cmd, {"VALID_MD5": "0" * 32})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("MD5 sum check failed", result.stderr)
+
+        # Checksums-ok branch: curl is not called.
+        with T.test_workdir() as tmp:
+            self.install_stubs(tmp)
+            self.write_rows(tmp)
+            result = T.run_rule(tmp, cmd, {"VDB_OUTPUT": "checksums ok"})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(T.read_calls(tmp, "curl"), [])
+
+    def test_dbgap_certificate_ngc_and_jwt_forwarding(self):
+        rows = [T.download_row(id="SRX1_SRR1", run_accession="SRR1", fastq_1="", fastq_aspera="")]
+        for edits, flag, value, sample in (
+            (T.EDITS_DBGAP_NGC, "--ngc", "dummy.ngc", "sra_prefetch_dbgap_sra_SRR9984183"),
+            (T.EDITS_DBGAP_JWT, "--perm", "dummy.jwt", "sra_prefetch_dbgap_sra_SRR9984183"),
+        ):
+            cmd = T.debug_commands(edits)[sample]
+            # `debug` redacts sensitive dbgap_key values; substitute the
+            # configured value the engine passes at runtime.
+            cmd = cmd.replace('"***"', '"%s"' % value)
+            with T.test_workdir() as tmp:
+                self.install_stubs(tmp)
+                T.write_runinfo_owned(tmp, "SRR9984183", rows, T.DOWNLOAD_HEADER)
+                result = T.run_rule(tmp, cmd, {"VALID_MD5": T.md5_hex(b"SRA-DATA")})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                argv = T.read_calls(tmp, "prefetch")[0]["argv"]
+                idx = argv.index(flag)
+                self.assertEqual(argv[idx + 1], value)
+
+    def test_prefetch_failure_retries_five_times_and_fails(self):
+        cmd = T.debug_commands()["sra_prefetch_fallback_sra_SRR9984183"]
+        with T.test_workdir() as tmp:
+            self.install_stubs(tmp)
+            self.write_rows(tmp)
+            result = T.run_rule(tmp, cmd, {"PREFETCH_FAIL": "1"})
+            self.assertNotEqual(result.returncode, 0)
+            prefetch = T.read_calls(tmp, "prefetch")
+            self.assertEqual(len(prefetch), 5)
+            sleeps = T.read_calls(tmp, "sleep")
+            self.assertEqual([c["argv"][0] for c in sleeps], ["1", "2", "4", "8"])
+            self.assertIn("Failed after 5 attempts", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

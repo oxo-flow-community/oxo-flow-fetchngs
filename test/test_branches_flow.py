@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""Executed offline tests for PRIDE, sample_names, aggregates, gates and mutation."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import port_testlib as T  # noqa: E402
+
+PRIDEPY_STUB = r'''
+import json, os, sys
+argv = sys.argv[1:]
+with open(os.environ['STUB_LOG'], 'a', encoding='utf-8') as fh:
+    fh.write(json.dumps({'tool': 'pridepy', 'argv': argv}) + '\n')
+if argv[0] == 'stream-files-metadata':
+    a = argv[argv.index('-a') + 1]
+    o = argv[argv.index('-o') + 1]
+    if os.environ.get('PRIDE_EMPTY') == '1':
+        open(o, 'w').close()
+        sys.exit(0)
+    records = [
+        {'fileName': 'a.raw', 'fileCategory': {'value': 'RAW'}},
+        {'fileName': 'b.mgf', 'fileCategory': {'value': 'PEAK'}},
+        {'fileName': 'c.sdrf.tsv', 'fileCategory': {'value': 'EXPERIMENTAL DESIGN'}},
+    ]
+    with open(o, 'w', encoding='utf-8') as fh:
+        json.dump(records, fh)
+    sys.exit(0)
+if argv[0] == 'download-file-by-name':
+    f = argv[argv.index('-f') + 1]
+    o = argv[argv.index('-o') + 1]
+    os.makedirs(o, exist_ok=True)
+    with open(os.path.join(o, f), 'w', encoding='utf-8') as fh:
+        if os.environ.get('PRIDE_EMPTY') != '1':
+            fh.write('PRIDE:' + f)
+    sys.exit(0)
+sys.exit(2)
+'''
+
+RUNINFO_HEADER = [
+    "id", "run_accession", "experiment_accession", "sample_accession",
+    "secondary_sample_accession", "study_accession", "secondary_study_accession",
+    "library_layout", "library_strategy", "instrument_platform",
+    "experiment_alias", "run_alias", "sample_alias",
+    "scientific_name", "sample_title", "experiment_title", "sample_description",
+    "fastq_1", "fastq_2", "md5_1", "md5_2", "single_end", "fastq_aspera",
+]
+
+
+def runinfo_row(**overrides):
+    row = {k: "" for k in RUNINFO_HEADER}
+    row.update({
+        "id": "SRX1_SRR9984183", "run_accession": "SRR9984183",
+        "experiment_accession": "SRX1", "sample_accession": "SAMN1",
+        "secondary_sample_accession": "SRS1", "study_accession": "PRJNA1",
+        "secondary_study_accession": "SRP1", "library_layout": "PAIRED",
+        "library_strategy": "RNA-Seq", "instrument_platform": "ILLUMINA",
+        "experiment_alias": "SRX1_alias", "run_alias": "SRR9984183_alias",
+        "sample_alias": "SAMN1_alias", "sample_description": "desc",
+        "scientific_name": "Homo sapiens",
+        "fastq_1": "ftp://example/SRR9984183_1.fastq.gz",
+        "fastq_2": "ftp://example/SRR9984183_2.fastq.gz",
+        "md5_1": "a" * 32, "md5_2": "b" * 32, "single_end": "false",
+        "fastq_aspera": "fasp.example:/v/SRR9984183_1.fastq.gz;fasp.example:/v/SRR9984183_2.fastq.gz",
+    })
+    row.update(overrides)
+    return row
+
+
+def dry_run(*args):
+    proc = subprocess.run(
+        [T.require_oxo(), "dry-run", "main.oxoflow", *args],
+        cwd=T.ROOT, capture_output=True, text=True, timeout=120,
+    )
+    return proc, proc.stdout + proc.stderr
+
+
+def plan_rules(text):
+    return set(__import__("re").findall(r"^\s+\d+\.\s+(\S+)\s+\[run", text, __import__("re").M))
+
+
+class PrideBranchTest(unittest.TestCase):
+    def install_stub(self, tmp):
+        T.write_stub(tmp / "bin", "pridepy", PRIDEPY_STUB)
+
+    def test_pride_metadata_and_download_categories_and_skip(self):
+        cmds = T.debug_commands()
+        meta_cmd = cmds["pride_files_metadata_pride_PXD000001"]
+        dl_cmd = cmds["pride_download_pride_PXD000001"]
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            result = T.run_rule(tmp, meta_cmd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            meta = tmp / "results" / "proteomics" / "metadata" / "PXD000001.files.json"
+            self.assertEqual(len(json.loads(meta.read_text())), 3)
+            self.assertEqual(len(T.read_calls(tmp, "pridepy")), 1)
+            result = T.run_rule(tmp, dl_cmd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            files_dir = tmp / "results" / "proteomics" / "files" / "PXD000001"
+            self.assertEqual(sorted(p.name for p in files_dir.iterdir()), ["a.raw", "c.sdrf.tsv"])
+            self.assertEqual((files_dir / "a.raw").read_text(), "PRIDE:a.raw")
+            downloads = T.read_calls(tmp, "pridepy")[1:]
+            self.assertEqual(len(downloads), 2)
+            for call in downloads:
+                self.assertIn("-p", call["argv"])
+                self.assertEqual(call["argv"][call["argv"].index("-p") + 1], "ftp")
+            self.assertFalse((tmp / ".pride_PXD000001.files.txt").exists())
+
+        # RAW,PEAK selects three files (including SDRF).
+        edits = [(
+            '[config.proteomics_file_categories]\ndefault = "RAW"',
+            '[config.proteomics_file_categories]\ndefault = "RAW,PEAK"',
+        )]
+        cmds2 = T.debug_commands(edits)
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            self.assertEqual(T.run_rule(tmp, cmds2["pride_files_metadata_pride_PXD000001"]).returncode, 0)
+            result = T.run_rule(tmp, cmds2["pride_download_pride_PXD000001"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            files_dir = tmp / "results" / "proteomics" / "files" / "PXD000001"
+            self.assertEqual(sorted(p.name for p in files_dir.iterdir()), ["a.raw", "b.mgf", "c.sdrf.tsv"])
+            self.assertEqual(len(T.read_calls(tmp, "pridepy")), 4)
+
+    def test_pride_empty_output_error_branches(self):
+        cmds = T.debug_commands()
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            result = T.run_rule(tmp, cmds["pride_files_metadata_pride_PXD000001"], {"PRIDE_EMPTY": "1"})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("No file metadata returned", result.stderr)
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            self.assertEqual(T.run_rule(tmp, cmds["pride_files_metadata_pride_PXD000001"]).returncode, 0)
+            result = T.run_rule(tmp, cmds["pride_download_pride_PXD000001"], {"PRIDE_EMPTY": "1"})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("is empty", result.stderr)
+
+
+class SampleNamesRuleTest(unittest.TestCase):
+    def test_sample_names_rule_writes_mapping_and_report(self):
+        cmd = T.debug_commands(T.EDITS_NAMES)["sra_sample_names"]
+        with T.test_workdir() as tmp:
+            (tmp / ".fetchngs").mkdir(exist_ok=True)
+            (tmp / ".fetchngs" / "sra_ids.txt").write_text("SRR9984183\n")
+            (tmp / "test" / "fixtures" / "sample_names.csv").write_text(
+                "accession,name,sample\nSRR9984183,{run_accession}_{scientific_name},liver\n"
+            )
+            T.write_runinfo_owned(tmp, "SRR9984183", [runinfo_row()], RUNINFO_HEADER)
+            result = T.run_rule(tmp, cmd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            mapping = tmp / "results" / "ngs" / "metadata" / "sample_names.tsv"
+            report = tmp / "results" / "ngs" / "samplesheet" / "sample_names_report.tsv"
+            self.assertTrue(mapping.is_file() and report.is_file())
+            lines = mapping.read_text().splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertEqual(lines[0].split("\t")[:3], ["run_accession", "sample_name", "sample_label"])
+            fields = lines[1].split("\t")
+            self.assertEqual(fields[0], "SRR9984183")
+            self.assertEqual(fields[1], "SRR9984183_Homo_sapiens")
+            self.assertEqual(fields[2], "liver")
+            report_lines = report.read_text().splitlines()
+            self.assertGreaterEqual(len(report_lines), 2)
+            self.assertIn("named", "\n".join(report_lines))
+
+    def test_sample_names_invalid_file_and_fastqdl_rejected(self):
+        cmd = T.debug_commands(T.EDITS_NAMES)["sra_sample_names"]
+        with T.test_workdir() as tmp:
+            (tmp / ".fetchngs").mkdir(exist_ok=True)
+            (tmp / ".fetchngs" / "sra_ids.txt").write_text("SRR9984183\n")
+            T.write_runinfo_owned(tmp, "SRR9984183", [runinfo_row()], RUNINFO_HEADER)
+            (tmp / "test" / "fixtures" / "sample_names.csv").write_text(
+                "accession,name,sample\nBAD,{run_accession},x\n"
+            )
+            result = T.run_rule(tmp, cmd)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((tmp / "results" / "ngs" / "metadata" / "sample_names.tsv").exists())
+
+        edits = T.EDITS_FASTQDL_NOARGS + T.EDITS_NAMES
+        cmd = T.debug_commands(edits)["sra_sample_names"]
+        with T.test_workdir() as tmp:
+            (tmp / ".fetchngs").mkdir(exist_ok=True)
+            (tmp / ".fetchngs" / "sra_ids.txt").write_text("SRR9984183\n")
+            T.write_runinfo_owned(tmp, "SRR9984183", [runinfo_row()], RUNINFO_HEADER)
+            result = T.run_rule(tmp, cmd)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("fastq-dl", result.stderr + result.stdout)
+
+
+class AggregatesTest(unittest.TestCase):
+    def test_combine_samplesheets_mappings_multiqc_and_missing_file_error(self):
+        cmds = T.debug_commands()
+        with T.test_workdir() as tmp:
+            (tmp / ".fetchngs").mkdir(exist_ok=True)
+            (tmp / ".fetchngs" / "sra_ids.txt").write_text("IDB\nIDA\nIDC\n")
+            sheet_dir = tmp / "results" / "ngs" / "samplesheet"
+            sheet_dir.mkdir(parents=True, exist_ok=True)
+            header = "sample,fastq_1,fastq_2\n"
+            (sheet_dir / "IDA.samplesheet.csv").write_text(header + '"S2","f2","g2"\n')
+            (sheet_dir / "IDB.samplesheet.csv").write_text(header + '"S1","f1","g1"\n')
+            (sheet_dir / "IDC.samplesheet.csv").write_text("")
+            result = T.run_rule(tmp, cmds["combine_samplesheets"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            out = (sheet_dir / "samplesheet.csv").read_text().splitlines()
+            self.assertEqual(out, ["sample,fastq_1,fastq_2", '"S1","f1","g1"', '"S2","f2","g2"'])
+
+            mh = "run_accession,sample_name\n"
+            (sheet_dir / "IDA.mappings.csv").write_text(mh + "R2,S2\n")
+            (sheet_dir / "IDB.mappings.csv").write_text(mh + "R1,S1\n")
+            (sheet_dir / "IDC.mappings.csv").write_text("")
+            result = T.run_rule(tmp, cmds["combine_mappings"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            mout = (sheet_dir / "id_mappings.csv").read_text().splitlines()
+            self.assertEqual(mout, ["run_accession,sample_name", "R1,S1", "R2,S2"])
+            result = T.run_rule(tmp, cmds["multiqc_mappings_config"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            conf = (sheet_dir / "multiqc_config.yml").read_text()
+            self.assertIn("sample_names_rename_buttons:\n  - run_accession\n  - sample_name", conf)
+            self.assertIn("- [R1, S1]", conf)
+
+        with T.test_workdir() as tmp:
+            (tmp / ".fetchngs").mkdir(exist_ok=True)
+            (tmp / ".fetchngs" / "sra_ids.txt").write_text("MISSING\n")
+            result = T.run_rule(tmp, cmds["combine_samplesheets"])
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("expected per-id samplesheet", result.stderr)
+            result = T.run_rule(tmp, cmds["combine_mappings"])
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("expected per-id mappings", result.stderr)
+
+
+class GateMatrixTest(unittest.TestCase):
+    def assert_branch(self, args, present=(), absent=()):
+        proc, text = dry_run(*args)
+        self.assertEqual(proc.returncode, 0, text[-800:])
+        rules = plan_rules(text)
+        for name in present:
+            self.assertIn(name, rules, "%s missing for %s" % (name, args))
+        for name in absent:
+            self.assertNotIn(name, rules, "%s unexpectedly planned for %s" % (name, args))
+        env_lines = [l for l in text.splitlines() if l.strip().startswith("env=")]
+        self.assertTrue(env_lines)
+        self.assertTrue(all(l.strip() == "env=conda" for l in env_lines), set(l.strip() for l in env_lines))
+        self.assertNotIn("env=singularity", text)
+        self.assertNotIn("env=docker", text)
+        return rules, text
+
+    def test_download_branch_gates(self):
+        rules, text = self.assert_branch(
+            [],
+            present=["sra_fastq_ftp_sra_SRR9984183", "sra_prefetch_fallback_sra_SRR9984183",
+                     "sra_fastq_sratools_fallback_sra_SRR9984183",
+                     "pride_files_metadata_pride_PXD000001", "pride_download_pride_PXD000001"],
+            absent=["sra_prefetch_sra_SRR9984183", "sra_fastq_sratools_sra_SRR9984183",
+                    "sra_fastq_aspera_sra_SRR9984183", "sra_fastq_fastqdl_sra_SRR9984183"],
+        )
+        self.assertIn("Plan: would run: 28", text)
+        self.assert_branch(
+            ["--download_method", "sratools"],
+            present=["sra_prefetch_sra_SRR9984183", "sra_fastq_sratools_sra_SRR9984183"],
+            absent=["sra_fastq_ftp_sra_SRR9984183", "sra_prefetch_fallback_sra_SRR9984183"],
+        )
+        self.assert_branch(
+            ["--download_method", "sratools", "--dbgap_key", "dummy.ngc"],
+            present=["sra_prefetch_dbgap_sra_SRR9984183", "sra_fastq_sratools_dbgap_sra_SRR9984183"],
+            absent=["sra_prefetch_sra_SRR9984183", "sra_fastq_sratools_sra_SRR9984183"],
+        )
+        self.assert_branch(
+            ["--download_method", "aspera"],
+            present=["sra_fastq_aspera_sra_SRR9984183",
+                     "sra_fastq_ftp_aspera_fallback_sra_SRR9984183",
+                     "sra_prefetch_fallback_sra_SRR9984183"],
+            absent=["sra_fastq_ftp_sra_SRR9984183", "sra_fastq_fastqdl_sra_SRR9984183"],
+        )
+        self.assert_branch(
+            ["--download_method", "fastq-dl", "extra_fastqdl_args=--protocol https"],
+            present=["sra_fastq_fastqdl_sra_SRR9984183", "sra_prefetch_fallback_sra_SRR9984183"],
+            absent=["sra_fastq_ftp_sra_SRR9984183", "sra_fastq_sratools_sra_SRR9984183"],
+        )
+        self.assert_branch(
+            ["--sra_tools_fallback", "false"],
+            present=["sra_fastq_ftp_sra_SRR9984183"],
+            absent=["sra_prefetch_fallback_sra_SRR9984183", "sra_fastq_sratools_fallback_sra_SRR9984183"],
+        )
+        self.assert_branch(
+            ["--skip_download", "true"],
+            present=["sra_to_samplesheet_sra_SRR9984183", "pride_files_metadata_pride_PXD000001"],
+            absent=["sra_fastq_ftp_sra_SRR9984183", "sra_prefetch_fallback_sra_SRR9984183",
+                    "pride_download_pride_PXD000001"],
+        )
+
+    def test_pride_only_sample_names_pipelines_and_invalid_options(self):
+        rules, _ = self.assert_branch(
+            ["--samples", "PXD000001"],
+            present=["check_ids", "pride_files_metadata_pride_PXD000001",
+                     "pride_download_pride_PXD000001"],
+            absent=["sra_fastq_ftp_sra_SRR9984183", "sra_ids_to_runinfo_sra_SRR9984183"],
+        )
+        self.assertEqual(rules, {"check_ids", "pride_files_metadata_pride_PXD000001",
+                                 "pride_download_pride_PXD000001", "combine_samplesheets",
+                                 "combine_mappings", "multiqc_mappings_config"})
+        rules, _ = self.assert_branch(
+            ["--sample_names", "test/fixtures/sample_names.csv"],
+            present=["sra_sample_names", "sra_fastq_ftp_sra_SRR9984183"],
+        )
+        self.assertIn("sra_sample_names", rules)
+        for pipeline in ("ampliseq", "atacseq", "detaxizer", "mag", "metatdenovo",
+                         "rnaseq", "sarek", "taxprofiler", "viralmetagenome", "viralrecon"):
+            self.assert_branch(
+                ["--nf_core_pipeline", pipeline],
+                present=["sra_to_samplesheet_sra_SRR9984183"],
+            )
+        for bad_args, needle in (
+            (["--download_method", "aws"], "invalid value 'aws'"),
+            (["--nf_core_pipeline", "not_a_pipeline"], "invalid value"),
+            (["--proteomics_file_categories", "NOPE"], "invalid value 'NOPE'"),
+        ):
+            proc, text = dry_run(*bad_args)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(needle, text)
+
+
+class RuleShellIntegrationTest(unittest.TestCase):
+    def test_check_ids_and_python_rule_chain_end_to_end(self):
+        cmds = T.debug_commands()
+        with T.test_workdir() as tmp:
+            result = T.run_rule(tmp, cmds["check_ids"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                (tmp / "results" / "pipeline_info" / "input_ids.txt").read_text().splitlines(),
+                ["DRR028935", "ERR1160846", "PXD000001", "SRR9984183"],
+            )
+            self.assertEqual(
+                (tmp / ".fetchngs" / "sra_ids.txt").read_text().splitlines(),
+                ["DRR028935", "ERR1160846", "SRR9984183"],
+            )
+            self.assertEqual(
+                (tmp / ".fetchngs" / "pride_ids.txt").read_text().splitlines(),
+                ["PXD000001"],
+            )
+
+        raw_header = [
+            "run_accession", "experiment_accession", "sample_accession",
+            "experiment_alias", "run_alias", "sample_alias", "experiment_title",
+            "sample_title", "sample_description", "library_layout",
+            "library_strategy", "instrument_platform", "scientific_name",
+            "fastq_ftp", "fastq_md5", "fastq_aspera",
+        ]
+        raw = {
+            "run_accession": "SRR9984183", "experiment_accession": "SRX1",
+            "sample_accession": "SAMN1", "experiment_alias": "SRX1_alias",
+            "run_alias": "SRR9984183_alias", "sample_alias": "SAMN1_alias",
+            "experiment_title": "exp", "sample_title": "sample",
+            "sample_description": "desc", "library_layout": "PAIRED",
+            "library_strategy": "RNA-Seq", "instrument_platform": "ILLUMINA",
+            "scientific_name": "Homo sapiens",
+            "fastq_ftp": "ftp.example/SRR9984183_1.fastq.gz;ftp.example/SRR9984183_2.fastq.gz",
+            "fastq_md5": "a" * 32 + ";" + "b" * 32,
+            "fastq_aspera": "fasp.example:/v/SRR9984183_1.fastq.gz;fasp.example:/v/SRR9984183_2.fastq.gz",
+        }
+        with T.test_workdir() as tmp:
+            (tmp / ".fetchngs" / "sra_ids.txt").write_text("SRR9984183\n")
+            T.write_tsv(tmp / "results" / "ngs" / "metadata" / "SRR9984183.runinfo.tsv",
+                        [raw], raw_header)
+            result = T.run_rule(tmp, cmds["sra_runinfo_to_ftp_sra_SRR9984183"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = T.run_rule(tmp, cmds["sra_run_ownership"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                (tmp / ".fetchngs" / "run_owner.tsv").read_text().splitlines(),
+                ["run_accession\towner_sample", "SRR9984183\tSRR9984183"],
+            )
+            result = T.run_rule(tmp, cmds["sra_apply_ownership_sra_SRR9984183"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = T.run_rule(tmp, cmds["sra_to_samplesheet_sra_SRR9984183"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = T.run_rule(tmp, cmds["combine_samplesheets"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = T.run_rule(tmp, cmds["combine_mappings"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = T.run_rule(tmp, cmds["multiqc_mappings_config"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            sheet = tmp / "results" / "ngs" / "samplesheet" / "samplesheet.csv"
+            lines = sheet.read_text().splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertTrue(lines[0].startswith('"sample"'))
+            self.assertIn("SRR9984183_1.fastq.gz", lines[1])
+            mappings = (tmp / "results" / "ngs" / "samplesheet" / "id_mappings.csv").read_text()
+            self.assertIn("SRR9984183", mappings)
+            conf = (tmp / "results" / "ngs" / "samplesheet" / "multiqc_config.yml").read_text()
+            self.assertIn("sample_names_rename_buttons:", conf)
+
+
+class EnvAuditMutationTest(unittest.TestCase):
+    def copy_repo(self):
+        tmp = Path(tempfile.mkdtemp(prefix="fetchngs-mut-"))
+        ignore = shutil.ignore_patterns(".git", "results*", ".oxo-flow", "__pycache__", "*.pyc")
+        dst = tmp / "repo"
+        shutil.copytree(T.ROOT, dst, ignore=ignore)
+        return tmp, dst
+
+    def test_mutations_are_caught_by_env_audit(self):
+        # Baseline audit passes on the untouched copy.
+        tmp, dst = self.copy_repo()
+        try:
+            proc = subprocess.run([sys.executable, "test/env_pin_audit.py"],
+                                  cwd=dst, capture_output=True, text=True, timeout=120)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+            # Mutation 1: a container directive injected into the workflow.
+            main_path = dst / "main.oxoflow"
+            original = main_path.read_text()
+            main_path.write_text(original.replace(
+                'conda = "envs/python313.yaml"',
+                'singularity = "docker://quay.io/biocontainers/python:3.13.7"',
+                1,
+            ))
+            proc = subprocess.run([sys.executable, "test/env_pin_audit.py"],
+                                  cwd=dst, capture_output=True, text=True, timeout=120)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("container directive", proc.stdout)
+            main_path.write_text(original)
+
+            # Mutation 2: an unpinned dependency in an env spec.
+            spec_path = dst / "envs" / "python313.yaml"
+            original = spec_path.read_text()
+            spec_path.write_text(original.replace("- python=3.13.7", "- python>=3.13", 1))
+            proc = subprocess.run([sys.executable, "test/env_pin_audit.py"],
+                                  cwd=dst, capture_output=True, text=True, timeout=120)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("not exact-pinned", proc.stdout)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

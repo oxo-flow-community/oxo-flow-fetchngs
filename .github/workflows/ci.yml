@@ -18,15 +18,15 @@ jobs:
 
       - name: Install oxo-flow (pinned release tarball)
         # Determinism: pin the engine instead of floating releases/latest.
-        # v0.35.0 is the release this workflow's gates (validate / lint /
-        # dry-run matrix / debug / unit tests + the completion-notification script check) are
-        # demonstrated green on. Do not float again casually: a floating
+        # v0.36.1 is the release this converted workflow (validate / lint /
+        # dry-run matrix / debug / env audit / branch tests) is verified
+        # green on locally and in CI. Do not float again casually: a floating
         # engine silently re-bases what "green" means. If a future engine
         # release rejects this workflow, pin the last release with green CI
         # on this repo instead of weakening test/run.sh.
         run: |
           curl -fL -o oxo-flow.tar.gz \
-            https://github.com/Traitome/oxo-flow/releases/download/v0.35.0/oxo-flow-v0.35.0-x86_64-unknown-linux-gnu.tar.gz
+            https://github.com/Traitome/oxo-flow/releases/download/v0.36.1/oxo-flow-v0.36.1-x86_64-unknown-linux-gnu.tar.gz
           tar xzf oxo-flow.tar.gz
           sudo mv oxo-flow /usr/local/bin/
           oxo-flow --version

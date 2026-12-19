@@ -1,0 +1,37 @@
+# Python 3.9.5 (upstream python:3.9.5 module environment).
+# Used by
+# SRA_RUNINFO_TO_FTP, the ownership dedup rules,
+# sra_to_samplesheet and MULTIQC_MAPPINGS_CONFIG.
+name: python39
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - _openmp_mutex=4.5
+  - ca-certificates=2026.11.20
+  - ld_impl_linux-64=2.46.1
+  - libffi=3.3
+  - libgcc=16.2.0
+  - libgcc-ng=16.2.0
+  - libgomp=16.2.0
+  - liblzma=5.8.5
+  - liblzma-devel=5.8.5
+  - libsqlite=3.46.0
+  - libstdcxx=16.2.0
+  - libstdcxx-ng=16.2.0
+  - libzlib=1.2.13
+  - ncurses=6.6
+  - openssl=1.1.1w
+  - pip=25.2
+  - python=3.9.5
+  - readline=8.3
+  - setuptools=80.9.0
+  - sqlite=3.46.0
+  - tk=8.6.13
+  - tzdata=2026e
+  - wheel=0.45.1
+  - xz=5.8.5
+  - xz-gpl-tools=5.8.5
+  - xz-tools=5.8.5
+  - zlib=1.2.13

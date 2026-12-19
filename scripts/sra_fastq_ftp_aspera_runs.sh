@@ -2,7 +2,7 @@
 # Shared per-run FTP download loop for the when-gated branches of the
 # oxo-flow-fetchngs port (upstream SRA_FASTQ_FTP, nf-core/fetchngs 2.0.0:
 # wget 1.25.0 with the PR 325 wait flags `-t 5 -nv -w 5 --random-wait -c -T 60`,
-# Seqera Wave image):
+# conda env envs/gzip-wget.yaml):
 #   - sra_fastq_ftp_aspera_fallback  (download_method = 'aspera', sra_tools_fallback)
 # The default-config rule (sra_fastq_ftp in main.oxoflow) carries the same
 # logic inline: its rendered command is frozen by the byte-identical dry-run

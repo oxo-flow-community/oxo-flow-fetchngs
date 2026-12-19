@@ -1,0 +1,35 @@
+# Python 3.13.7 (upstream python:3.13.7 module environment).
+# Upstream local modules SRA_IDS_TO_RUNINFO, SRA_NCBI_LOOKUP and
+# PIPELINE_INITIALISATION (assigned to check_ids) pin python=3.13.7;
+# the shell wrappers also call
+# sed/cat, so coreutils and sed are pinned for a hermetic PATH.
+name: python313
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - _openmp_mutex=4.5
+  - bzip2=1.0.8
+  - ca-certificates=2026.11.20
+  - coreutils=9.12
+  - ld_impl_linux-64=2.46.1
+  - libexpat=2.11.0
+  - libffi=3.4.6
+  - libgcc=16.2.0
+  - libgomp=16.2.0
+  - liblzma=5.8.5
+  - libmpdec=4.0.0
+  - libsqlite=3.55.0
+  - libuuid=2.42.4
+  - libzlib=1.3.2
+  - ncurses=6.6
+  - openssl=3.6.5
+  - pip=26.3.1
+  - python=3.13.7
+  - python_abi=3.13
+  - readline=8.3
+  - sed=4.10
+  - tk=8.6.13
+  - tzdata=2026e
+  - zstd=1.5.7
