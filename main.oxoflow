@@ -815,6 +815,9 @@ tail -n +2 "$tsv" | while read -r line; do
         continue
     fi
     d=".fdl_{sample}_${run}"
+    # A failed attempt may leave a partial temp dir behind; start clean so
+    # engine retries cannot mix stale files into the output.
+    rm -rf "$d"
     mkdir -p "$d"
     (
         cd "$d"

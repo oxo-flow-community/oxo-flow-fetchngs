@@ -304,7 +304,10 @@ def main():
                 continue
             data = json.loads(proc.stdout)
             solved = {a["name"]: a["version"] for a in data.get("actions", {}).get("LINK", [])}
-            pins = {d.split("=")[0]: d.split("=", 1)[1] for d in deps if "=" in d}
+            pins = {
+                d.split("=", 1)[0].split("::")[-1]: d.split("=", 1)[1]
+                for d in deps if "=" in d
+            }
             missing = sorted(set(pins) - set(solved))
             extra = sorted(set(solved) - set(pins))
             mismatch = sorted(

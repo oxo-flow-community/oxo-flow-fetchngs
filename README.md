@@ -324,8 +324,9 @@ branches.
   conda environments under `envs/` (full closure; no container runtime
   required; the aggregation rules now use `envs/coreutils.yaml` too).
 - The fastq-dl rule resolves its output directories to absolute paths before
-  the per-run `cd` (discovered by the new branch test: a relative `out_dir`
-  made the `mv` targets resolve under the per-run temp directory).
+  the per-run `cd` and clears stale `.fdl_*` temp dirs before each attempt
+  (discovered by the new branch test: a relative `out_dir` made the `mv`
+  targets resolve under the per-run temp directory).
 
 ## Excluded upstream branches
 
@@ -437,7 +438,8 @@ the executed branch suites
 deterministic fixtures and stubbed network tools for FTP/sra-tools/Aspera/
 fastq-dl, fallback and dbGaP branches, `skip_download`, `--sample_names`,
 PRIDE, all `nf_core_pipeline` targets, error/failure branches, rerun/stale
-cleanup and mutation self-tests), workflow/metadata consistency checks, a
+cleanup, Aspera `GEM_HOME` preservation/prefix-fallback regression and
+mutation self-tests), workflow/metadata consistency checks, a
 dry-run matrix (default, PRIDE-only, `skip_download`, `sample_names`, all
 nf_core pipelines, sratools, aspera, fastq-dl + extra args, sratools
 fallback on/off, dbGaP), a debug-output

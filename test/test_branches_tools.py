@@ -40,7 +40,11 @@ ASCLI_STUB = r"""
 import json, os, stat, sys
 argv = sys.argv[1:]
 with open(os.environ['STUB_LOG'], 'a', encoding='utf-8') as fh:
-    fh.write(json.dumps({'tool': 'ascli', 'argv': argv}) + '\n')
+    fh.write(json.dumps({
+        'tool': 'ascli', 'argv': argv,
+        'env': {'GEM_HOME': os.environ.get('GEM_HOME'),
+                'CONDA_PREFIX': os.environ.get('CONDA_PREFIX')},
+    }) + '\n')
 if argv[:2] == ['conf', 'ascp'] and 'install' in argv:
     sdk = os.path.join(os.environ['HOME'], '.aspera', 'sdk')
     os.makedirs(sdk, exist_ok=True)
@@ -61,6 +65,7 @@ with open(out, 'wb') as fh:
         with open(path, 'w', encoding='utf-8') as fh:
             fh.write(ascp_script)
         os.chmod(path, 0o755)
+    if os.environ.get('ASCLI_NO_BYPASS') != '1':
         with open(os.path.join(sdk, 'aspera_bypass_rsa.pem'), 'w', encoding='utf-8') as fh:
             fh.write('BYPASS')
 sys.exit(0)
@@ -243,8 +248,24 @@ class FastqdlBranchTest(unittest.TestCase):
         with T.test_workdir() as tmp:
             self.install_stub(tmp)
             T.write_runinfo_owned(tmp, "SRR9984183", rows, header)
+            stale = tmp / ".fdl_SRR9984183_SRR1"
+            stale.mkdir()
+            (stale / "stale.fastq.gz").write_bytes(b"stale")
             result = T.run_rule(tmp, cmd, {"FASTQDL_FAIL": "1"})
             self.assertNotEqual(result.returncode, 0)
+            # Pre-clean removes stale files left by a previous failed attempt.
+            self.assertFalse((stale / "stale.fastq.gz").exists())
+            # A retry succeeds without leaking stale/temp files.
+            T.clear_calls(tmp)
+            result = T.run_rule(tmp, cmd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            fastq = tmp / "results" / "ngs" / "fastq"
+            self.assertEqual(
+                sorted(p.name for p in fastq.glob("*.fastq.gz")),
+                ["SRR1_1.fastq.gz", "SRR1_2.fastq.gz"],
+            )
+            self.assertFalse((fastq / "stale.fastq.gz").exists())
+            self.assertEqual(list(tmp.glob(".fdl_*")), [])
 
 
 class AsperaBranchTest(unittest.TestCase):
@@ -308,12 +329,17 @@ class AsperaBranchTest(unittest.TestCase):
             self.assertEqual(len(T.read_calls(tmp, "ascp")), 1)
             self.assertEqual((fastq / "SRX1_SRR1_2.fastq.gz").read_bytes(), expected["SRX1_SRR1_2.fastq.gz"])
 
-        # Error branches: missing SDK binary/bypass key and md5 mismatch.
-        with T.test_workdir() as tmp:
-            self.install_stub(tmp)
-            T.write_runinfo_owned(tmp, "SRR9984183", rows, T.DOWNLOAD_HEADER)
-            result = T.run_rule(tmp, cmd, {"ASCLI_NO_ASCP": "1"})
-            self.assertNotEqual(result.returncode, 0)
+        # Error branches: missing SDK binary, missing bypass key and md5 mismatch.
+        for env_flag, needle in (
+            ("ASCLI_NO_ASCP", "ascp not found"),
+            ("ASCLI_NO_BYPASS", "Bypass key not found"),
+        ):
+            with T.test_workdir() as tmp:
+                self.install_stub(tmp)
+                T.write_runinfo_owned(tmp, "SRR9984183", rows, T.DOWNLOAD_HEADER)
+                result = T.run_rule(tmp, cmd, {env_flag: "1"})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(needle, result.stderr)
         bad = [T.download_row(
             id="SRX1_SRR1", run_accession="SRR1", fastq_aspera=f3,
             md5_1="0" * 32, single_end="true",
@@ -324,6 +350,53 @@ class AsperaBranchTest(unittest.TestCase):
             result = T.run_rule(tmp, cmd)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("FAILED", result.stdout + result.stderr)
+
+    def gem_home_for(self, cmd, env_extra):
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            T.write_runinfo_owned(tmp, "SRR9984183", [], T.DOWNLOAD_HEADER)
+            result = T.run_rule(tmp, cmd, env_extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = T.read_calls(tmp, "ascli")
+            self.assertEqual(len(calls), 1)
+            return calls[0]["env"]["GEM_HOME"]
+
+    def test_aspera_gem_home_preserved_prefix_fallback_and_mutation(self):
+        cmd = T.debug_commands(T.EDITS_ASPERA)["sra_fastq_aspera_sra_SRR9984183"]
+        prefix = "/tmp/fake-conda-prefix"
+        # (a) A preset GEM_HOME (conda activation) is preserved.
+        self.assertEqual(
+            self.gem_home_for(cmd, {"GEM_HOME": "/tmp/preset-gems", "CONDA_PREFIX": prefix}),
+            "/tmp/preset-gems",
+        )
+        # (b) Unset GEM_HOME resolves to $CONDA_PREFIX/share/rubygems.
+        self.assertEqual(
+            self.gem_home_for(cmd, {"GEM_HOME": None, "CONDA_PREFIX": prefix}),
+            prefix + "/share/rubygems",
+        )
+        # (c) Without a conda prefix, keep the upstream image fallback path.
+        self.assertEqual(
+            self.gem_home_for(cmd, {"GEM_HOME": None, "CONDA_PREFIX": None}),
+            "/usr/local/share/rubygems",
+        )
+        # Mutation self-test: reverting to the upstream-only export breaks (b).
+        old_block = (
+            'if [ -z "${GEM_HOME:-}" ]; then\n'
+            '    export GEM_HOME="${CONDA_PREFIX:-/usr/local}/share/rubygems"\n'
+            'fi'
+        )
+        mutated = T.debug_commands_mutated([
+            ('download_method = { default = "ftp"',
+             'download_method = { default = "aspera"'),
+            (old_block, 'export GEM_HOME="${GEM_HOME:-/usr/local/share/rubygems}"'),
+        ])
+        mutated_cmd = mutated["sra_fastq_aspera_sra_SRR9984183"]
+        mutated_home = self.gem_home_for(
+            mutated_cmd, {"GEM_HOME": None, "CONDA_PREFIX": prefix}
+        )
+        self.assertEqual(mutated_home, "/usr/local/share/rubygems")
+        with self.assertRaises(AssertionError):
+            self.assertEqual(mutated_home, prefix + "/share/rubygems")
 
 
 if __name__ == "__main__":

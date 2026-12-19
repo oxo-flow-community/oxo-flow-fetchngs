@@ -103,17 +103,8 @@ def parse_debug(text):
     return commands
 
 
-def debug_commands(edits=()):
-    """Render expanded commands for a config branch; cached per edit set."""
-    key = tuple(edits)
-    if key in _DEBUG_CACHE:
-        return _DEBUG_CACHE[key]
+def _debug_for_text(text):
     oxo = require_oxo()
-    text = MAIN_TEXT
-    for old, new in edits:
-        if old not in text:
-            raise AssertionError("config edit target not found: %r" % old)
-        text = text.replace(old, new)
     tmp = Path(tempfile.mkdtemp(prefix="fetchngs-debug-"))
     try:
         wf = tmp / "main.oxoflow"
@@ -125,11 +116,34 @@ def debug_commands(edits=()):
         )
         if proc.returncode != 0:
             raise AssertionError("debug failed: %s\n%s" % (proc.stderr[-1000:], proc.stdout[-1000:]))
-        commands = parse_debug(proc.stdout + proc.stderr)
-        _DEBUG_CACHE[key] = commands
-        return commands
+        return parse_debug(proc.stdout + proc.stderr)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def debug_commands(edits=()):
+    """Render expanded commands for a config branch; cached per edit set."""
+    key = tuple(edits)
+    if key in _DEBUG_CACHE:
+        return _DEBUG_CACHE[key]
+    text = MAIN_TEXT
+    for old, new in edits:
+        if old not in text:
+            raise AssertionError("config edit target not found: %r" % old)
+        text = text.replace(old, new)
+    commands = _debug_for_text(text)
+    _DEBUG_CACHE[key] = commands
+    return commands
+
+
+def debug_commands_mutated(replacements=()):
+    """Render commands from a mutated copy of the workflow (mutation tests)."""
+    text = MAIN_TEXT
+    for old, new in replacements:
+        if old not in text:
+            raise AssertionError("mutation target not found: %r" % old)
+        text = text.replace(old, new, 1)
+    return _debug_for_text(text)
 
 
 _PYTHON_SHIM = '''#!/bin/sh
@@ -218,7 +232,11 @@ def run_rule(tmp, command, env_extra=None, timeout=120):
     env["LC_ALL"] = "C"
     env["STUB_LOG"] = str(tmp / "calls.jsonl")
     if env_extra:
-        env.update(env_extra)
+        for key, value in env_extra.items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = value
     return subprocess.run(
         ["bash", "-c", command], cwd=tmp, env=env,
         capture_output=True, text=True, timeout=timeout,
