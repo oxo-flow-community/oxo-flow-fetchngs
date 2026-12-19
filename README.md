@@ -127,11 +127,11 @@ its `.conda-lock/linux_amd64-*.txt` locks where those exist.
 |---|---|---|---|
 | `python:3.13.7` (SRA_IDS_TO_RUNINFO, SRA_NCBI_LOOKUP, check_ids) | `envs/python313.yaml` | `python=3.13.7`, `coreutils=9.12`, `sed=4.10` | `check_ids`, `sra_ids_to_runinfo`, `sra_sample_names` |
 | `python:3.9--1` (SRA_RUNINFO_TO_FTP, MULTIQC_MAPPINGS_CONFIG, ownership, samplesheet) | `envs/python39.yaml` | `python=3.9.5` | `sra_runinfo_to_ftp`, `sra_run_ownership`, `sra_apply_ownership`, `sra_to_samplesheet`, `multiqc_mappings_config` |
-| `gzip_wget:041a8ba200c3fa3f` | `envs/gzip-wget.yaml` | `gzip=1.14`, `wget=1.25.0`, `coreutils=9.12` | `sra_fastq_ftp`, `sra_fastq_ftp_aspera_fallback` |
+| `gzip_wget:041a8ba200c3fa3f` | `envs/gzip-wget.yaml` | `gzip=1.14`, `wget=1.25.0`, `coreutils=9.12`, `grep=3.12` | `sra_fastq_ftp`, `sra_fastq_ftp_aspera_fallback` |
 | `sra-tools_curl:c1e36977de327cd2` (prefetch lock) | `envs/sra-tools-curl.yaml` | `sra-tools=3.2.1`, `curl=8.14.1`, `ncbi-vdb=3.4.1`, `coreutils=9.12`, `grep=3.12`, `sed=4.10` | `sra_prefetch`, `sra_prefetch_fallback`, `sra_prefetch_dbgap` |
 | `sra-tools_pigz:dd7a0b6dd85ec25a` (fasterq-dump lock) | `envs/sra-tools-pigz.yaml` | `sra-tools=3.2.1`, `pigz=2.8`, `ncbi-vdb=3.4.1`, `coreutils=9.12`, `grep=3.12`, `sed=4.10` | `sra_fastq_sratools`, `sra_fastq_sratools_fallback`, `sra_fastq_sratools_dbgap` |
-| `fastq-dl:4.0.1--0758300a069ba945` | `envs/fastq-dl.yaml` | `fastq-dl=4.0.1`, `python=3.13.16`, `pysradb=2.5.1`, `sracha=0.7.1`, `wget=1.25.0`, `coreutils=9.12` | `sra_fastq_fastqdl` |
-| `aspera-cli:4.28.0--hdfd78af_0` | `envs/aspera-cli.yaml` | `aspera-cli=4.28.0`, `ruby=4.0.10`, `coreutils=9.12`, `findutils=4.10.0` (ascp bootstrapped at runtime) | `sra_fastq_aspera` |
+| `fastq-dl:4.0.1--0758300a069ba945` | `envs/fastq-dl.yaml` | `fastq-dl=4.0.1`, `python=3.13.16`, `pysradb=2.5.1`, `sracha=0.7.1`, `wget=1.25.0`, `coreutils=9.12`, `grep=3.12` | `sra_fastq_fastqdl` |
+| `aspera-cli:4.28.0--hdfd78af_0` | `envs/aspera-cli.yaml` | `aspera-cli=4.28.0`, `ruby=4.0.10`, `coreutils=9.12`, `findutils=4.10.0`, `grep=3.12` (ascp bootstrapped at runtime) | `sra_fastq_aspera` |
 | `pridepy:0.0.16` (stream-files-metadata + download-file) | `envs/pridepy.yaml` | `pridepy=0.0.16`, `python=3.15.2`, `httpx=0.27.2`, `boto3=1.44.15`, `requests=2.34.2`, `coreutils=9.12` | `pride_files_metadata`, `pride_download` |
 | system backend (previous unversioned bash/coreutils) | `envs/coreutils.yaml` | `coreutils=9.12` | `combine_samplesheets`, `combine_mappings` |
 
@@ -427,8 +427,10 @@ unit tests (`test/test_scripts.py`, including the upstream 2.0.0
 `sra_ids_to_runinfo.py --self-test` / `sra_ncbi_lookup.py --self-test`),
 the offline env-pin/container sweep (`test/env_pin_audit.py`: every
 `envs/*.yaml` name/channels/exact pins/full closure, every rule has a conda
-env, no container directive remains; `RUN_ENV_SOLVE=1` additionally resolves
-every spec for linux-64/glibc 2.28), the executed branch suites
+env whose pins cover its required tool packages (including helper-script
+`grep`/`sed`/`coreutils` use), no container directive remains;
+`RUN_ENV_SOLVE=1` additionally resolves every spec for linux-64/glibc 2.28),
+the executed branch suites
 (`test/test_branches_download.py`, `test/test_branches_tools.py`,
 `test/test_branches_flow.py`, `test/test_branches_samplesheet.py` with
 `test/port_testlib.py`: real rendered rule shells run offline with

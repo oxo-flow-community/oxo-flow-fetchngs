@@ -3,7 +3,8 @@
 # (FASTQDL module). Full closure seeded from upstream module
 # conda-lock linux_amd64-bd-0758300a069ba945_1.txt: fastq-dl=4.0.1,
 # python=3.13.16, pysradb=2.5.1, sracha=0.7.1, rich-click=1.9.9,
-# wget=1.25.0; coreutils is added for the rule's mkdir/mv/rm steps.
+# wget=1.25.0; coreutils is added for the rule's mkdir/mv/rm steps and grep
+# for the shared runinfo helper script.
 name: fastq-dl
 channels:
   - conda-forge
@@ -22,6 +23,7 @@ dependencies:
   - coreutils=9.12
   - cpython=3.13.16
   - fastq-dl=4.0.1
+  - grep=3.12
   - h2=4.4.1
   - hpack=4.2.0
   - hyperframe=6.1.0

@@ -9,7 +9,8 @@ Checks:
   * every envs/*.yaml: name == stem, allowed channels only, exact
     `name=version` pins, no pip/VCS/URL/local-installer dependencies
   * every rule in main.oxoflow declares a conda env; referenced == present;
-    each rule maps to the expected env (tool -> real package)
+    each rule maps to the expected env (tool -> real package) and the env
+    pins every tool/helper package the rule invokes (grep/sed/coreutils/...)
   * python-invoking rules have a direct python pin in their env
   * key direct + transitive closure pins are present (full closure)
   * no docker/singularity/container directive, registry reference or
@@ -72,7 +73,7 @@ REQUIRED_PINS = {
     },
     "gzip-wget": {
         "gzip": "1.14", "wget": "1.25.0", "coreutils": "9.12",
-        "openssl": "3.6.5", "libidn2": "2.3.8",
+        "grep": "3.12", "openssl": "3.6.5", "libidn2": "2.3.8",
     },
     "sra-tools-curl": {
         "sra-tools": "3.2.1", "curl": "8.14.1", "ncbi-vdb": "3.4.1",
@@ -90,10 +91,12 @@ REQUIRED_PINS = {
         "sracha": "0.7.1", "rich-click": "1.9.9", "wget": "1.25.0",
         "requests": "2.34.2", "urllib3": "2.8.0", "lxml": "6.1.3",
         "pandas": "3.0.6", "numpy": "2.5.4", "coreutils": "9.12",
+        "grep": "3.12",
     },
     "aspera-cli": {
         "aspera-cli": "4.28.0", "ruby": "4.0.10", "coreutils": "9.12",
-        "findutils": "4.10.0", "openssl": "3.6.5", "yaml": "0.2.7",
+        "findutils": "4.10.0", "grep": "3.12", "openssl": "3.6.5",
+        "yaml": "0.2.7",
     },
     "pridepy": {
         "pridepy": "0.0.16", "python": "3.15.2", "httpx": "0.27.2",
@@ -104,6 +107,35 @@ REQUIRED_PINS = {
     "coreutils": {
         "coreutils": "9.12", "libgcc": "16.2.0", "libgomp": "16.2.0",
     },
+}
+
+# Shell/tool binaries each rule invokes (directly or through its sourced
+# helper scripts: sample_name_prefix.sh / runinfo_columns.sh / ncbi_settings.sh
+# use grep+coreutils; prefetch helpers use grep/sed/coreutils).  The env must
+# provide these packages so rules are hermetic on a minimal compute node.
+RULE_REQUIRED_PACKAGES = {
+    "check_ids": {"python"},
+    "sra_ids_to_runinfo": {"python", "coreutils", "sed"},
+    "sra_runinfo_to_ftp": {"python"},
+    "sra_run_ownership": {"python"},
+    "sra_apply_ownership": {"python"},
+    "sra_sample_names": {"python", "coreutils"},
+    "sra_fastq_ftp": {"wget", "gzip", "coreutils", "grep"},
+    "sra_prefetch": {"sra-tools", "curl", "coreutils", "grep", "sed"},
+    "sra_fastq_sratools": {"sra-tools", "pigz", "coreutils", "grep", "sed"},
+    "sra_fastq_fastqdl": {"fastq-dl", "coreutils", "grep"},
+    "sra_prefetch_fallback": {"sra-tools", "curl", "coreutils", "grep", "sed"},
+    "sra_fastq_sratools_fallback": {"sra-tools", "pigz", "coreutils", "grep", "sed"},
+    "sra_prefetch_dbgap": {"sra-tools", "curl", "coreutils", "grep", "sed"},
+    "sra_fastq_sratools_dbgap": {"sra-tools", "pigz", "coreutils", "grep", "sed"},
+    "sra_fastq_aspera": {"aspera-cli", "coreutils", "findutils", "grep"},
+    "sra_fastq_ftp_aspera_fallback": {"wget", "gzip", "coreutils", "grep"},
+    "sra_to_samplesheet": {"python"},
+    "combine_samplesheets": {"coreutils"},
+    "combine_mappings": {"coreutils"},
+    "multiqc_mappings_config": {"python"},
+    "pride_files_metadata": {"pridepy"},
+    "pride_download": {"pridepy", "coreutils"},
 }
 
 
@@ -214,6 +246,15 @@ def main():
             }
             if "python" not in pins:
                 errors.append(f"rule {name}: uses python but {env} has no direct python pin")
+        env_pkgs = {
+            d.split("=")[0].split("::")[-1]
+            for d in env_data.get(stem, []) if "=" in d
+        }
+        missing_tools = sorted(RULE_REQUIRED_PACKAGES.get(name, set()) - env_pkgs)
+        if missing_tools:
+            errors.append(
+                f"rule {name}: env {stem} lacks required tool packages {missing_tools}"
+            )
         env_conda = (rule.get("environment") or {}).get("conda")
         if env_conda and "docker" in (rule.get("environment") or {}):
             errors.append(f"rule {name}: still has a container environment")
@@ -287,7 +328,8 @@ def main():
     print(
         f"PASS env-pin audit: {len(env_files)} specs, {len(rules)} rules, "
         f"{total_pins} exact conda pins ({per_env}); all deps exact-pinned, "
-        f"key direct+closure pins verified, every rule has a conda env, "
+        f"key direct+closure pins and required tool packages verified, "
+        f"every rule has a conda env, "
         f"0 container directives/references; {solve_note}"
     )
     return 0

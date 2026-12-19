@@ -1,11 +1,12 @@
-# aspera-cli 4.28.0 (+ ruby closure, coreutils, findutils).
+# aspera-cli 4.28.0 (+ ruby closure, coreutils, findutils, grep).
 # Replaces the upstream aspera-cli tool environment
 # (upstream local ASPERA_CLI module environment.yml
 # bioconda::aspera-cli=4.28.0). The package installs the real
 # `ascli` CLI gem; as in upstream, the `ascp` client itself is
 # bootstrapped at rule runtime by `ascli conf ascp install`
 # (requires outbound internet). coreutils/findutils cover the
-# rule's md5sum/find/mktemp/cut steps.
+# rule's md5sum/find/mktemp/cut steps; grep is used by the shared
+# runinfo/sample-name helpers sourced by the rule.
 name: aspera-cli
 channels:
   - conda-forge
@@ -14,10 +15,12 @@ channels:
 dependencies:
   - _openmp_mutex=4.5
   - aspera-cli=4.28.0
+  - bzip2=1.0.8
   - ca-certificates=2026.11.20
   - coreutils=9.12
   - findutils=4.10.0
   - gmp=6.3.0
+  - grep=3.12
   - libffi=3.7.0
   - libgcc=16.2.0
   - libgomp=16.2.0
@@ -26,6 +29,7 @@ dependencies:
   - libzlib=1.3.2
   - ncurses=6.6
   - openssl=3.6.5
+  - pcre2=10.49
   - readline=8.3
   - ruby=4.0.10
   - yaml=0.2.7

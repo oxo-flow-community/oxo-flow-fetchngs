@@ -1,7 +1,8 @@
-# gzip 1.14 + wget 1.25.0 + coreutils.
+# gzip 1.14 + wget 1.25.0 + coreutils + grep.
 # Replaces the upstream gzip_wget tool environment
 # (SRA_FASTQ_FTP and the per-run FTP fallback under aspera).
-# md5sum/head/tail/cut come from coreutils.
+# md5sum/head/tail/cut come from coreutils; grep is used by the shared
+# runinfo/sample-name helpers sourced by these rules.
 name: gzip-wget
 channels:
   - conda-forge
@@ -12,6 +13,7 @@ dependencies:
   - bzip2=1.0.8
   - ca-certificates=2026.11.20
   - coreutils=9.12
+  - grep=3.12
   - gzip=1.14
   - libgcc=16.2.0
   - libgomp=16.2.0

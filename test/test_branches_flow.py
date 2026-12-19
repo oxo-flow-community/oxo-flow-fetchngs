@@ -433,6 +433,16 @@ class EnvAuditMutationTest(unittest.TestCase):
                                   cwd=dst, capture_output=True, text=True, timeout=120)
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("not exact-pinned", proc.stdout)
+            spec_path.write_text(original)
+
+            # Mutation 3: drop a helper-required tool package (grep).
+            gw_path = dst / "envs" / "gzip-wget.yaml"
+            gw_original = gw_path.read_text()
+            gw_path.write_text(gw_original.replace("  - grep=3.12\n", ""))
+            proc = subprocess.run([sys.executable, "test/env_pin_audit.py"],
+                                  cwd=dst, capture_output=True, text=True, timeout=120)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("lacks required tool packages", proc.stdout)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
