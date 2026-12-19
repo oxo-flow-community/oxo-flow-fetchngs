@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Executed offline tests for sra_to_samplesheet, every nf_core_pipeline target
+and the downloadable-branch naming/skip/error branches."""
+import csv
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import port_testlib as T  # noqa: E402
+from test_branches_flow import RUNINFO_HEADER, runinfo_row  # noqa: E402
+
+MAPPING_TEST = (
+    'sample_mapping_fields = "experiment_accession,run_accession,sample_accession,'
+    'experiment_alias,run_alias,sample_alias,experiment_title,sample_title,sample_description"'
+)
+
+
+def run_samplesheet(test, edits, rows=None, sample="SRR9984183", extra_files=None):
+    cmd = T.debug_commands(edits)["sra_to_samplesheet_sra_%s" % sample]
+    with T.test_workdir() as tmp:
+        T.write_runinfo_owned(tmp, sample, rows or [runinfo_row()], RUNINFO_HEADER)
+        for rel, content in (extra_files or {}).items():
+            path = tmp / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        result = T.run_rule(tmp, cmd)
+        sheet = tmp / "results" / "ngs" / "samplesheet" / ("%s.samplesheet.csv" % sample)
+        mappings = tmp / "results" / "ngs" / "samplesheet" / ("%s.mappings.csv" % sample)
+        rows_out = []
+        if sheet.is_file():
+            with sheet.open(newline="", encoding="utf-8") as fh:
+                rows_out = list(csv.reader(fh))
+        maps_out = []
+        if mappings.is_file():
+            with mappings.open(newline="", encoding="utf-8") as fh:
+                maps_out = list(csv.reader(fh))
+        return result, rows_out, maps_out
+
+
+class SamplesheetPipelineTest(unittest.TestCase):
+    def test_all_nf_core_pipeline_targets(self):
+        expectations = {
+            "": [], "ampliseq": [("run", "")], "atacseq": [("replicate", "1")],
+            "metatdenovo": [], "rnaseq": [("strandedness", "auto")],
+            "sarek": [("patient", "SAMN1")], "taxprofiler": [("fasta", "")],
+            "viralrecon": [],
+        }
+        for pipeline, extras in expectations.items():
+            with self.subTest(pipeline=pipeline or "default"):
+                edits = T.pipeline_edits(pipeline) if pipeline else ()
+                result, rows, maps = run_samplesheet(self, edits)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                header, row = rows[0], rows[1]
+                self.assertEqual(header[:3], ["sample", "fastq_1", "fastq_2"])
+                for key, value in extras:
+                    self.assertEqual(row[header.index(key)], value)
+                self.assertEqual(len([k for k in header[:3 + len(extras)] if k in
+                                      ("strandedness", "replicate", "fasta", "run", "patient")]),
+                                 len(extras))
+                self.assertEqual(row[0], "SRX1")
+                self.assertEqual(row[1], "results/ngs/fastq/SRX1_SRR9984183_1.fastq.gz")
+                self.assertEqual(row[2], "results/ngs/fastq/SRX1_SRR9984183_2.fastq.gz")
+                self.assertEqual(len(rows), 2)
+                self.assertEqual(len(maps), 2)
+
+        # mag 5.x columns
+        result, rows, _ = run_samplesheet(self, T.pipeline_edits("mag"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        header, row = rows[0], rows[1]
+        self.assertEqual(header[:8], [
+            "sample", "run", "group", "short_reads_1", "short_reads_2",
+            "short_reads_platform", "long_reads", "long_reads_platform",
+        ])
+        self.assertEqual(row[0], "SRX1")
+        self.assertEqual(row[1], "SRR9984183")
+        self.assertEqual(row[2], "PRJNA1")
+        self.assertTrue(row[3].endswith("SRX1_SRR9984183_1.fastq.gz"))
+        self.assertEqual(row[4], "results/ngs/fastq/SRX1_SRR9984183_2.fastq.gz")
+        self.assertEqual(row[5], "ILLUMINA")
+        self.assertEqual(row[6], "")
+        self.assertEqual(row[7], "")
+
+        # mag long-read row
+        long_row = runinfo_row(instrument_platform="OXFORD_NANOPORE")
+        result, rows, _ = run_samplesheet(self, T.pipeline_edits("mag"), rows=[long_row])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        header, row = rows[0], rows[1]
+        self.assertEqual(row[header.index("short_reads_1")], "")
+        self.assertEqual(row[header.index("long_reads")],
+                         "results/ngs/fastq/SRX1_SRR9984183_1.fastq.gz")
+        self.assertEqual(row[header.index("long_reads_platform")], "OXFORD_NANOPORE")
+
+        # detaxizer columns
+        result, rows, _ = run_samplesheet(self, T.pipeline_edits("detaxizer"))
+        header, row = rows[0], rows[1]
+        self.assertEqual(header[:4], ["sample", "short_reads_fastq_1", "short_reads_fastq_2",
+                                      "long_reads_fastq_1"])
+        self.assertEqual(row[0], "SRX1_SRR9984183")
+        self.assertEqual(row[1], "results/ngs/fastq/SRX1_SRR9984183_1.fastq.gz")
+        self.assertEqual(row[3], "")
+
+        # viralmetagenome columns
+        result, rows, _ = run_samplesheet(self, T.pipeline_edits("viralmetagenome"))
+        header, row = rows[0], rows[1]
+        self.assertEqual(header[:4], ["sample", "group", "fastq_1", "fastq_2"])
+        self.assertEqual(row[0], "SRR9984183")
+        self.assertEqual(row[1], "SRX1")
+
+    def test_download_branch_naming_skip_sample_names_and_error(self):
+        # skip_download keeps ENA links, not local fastq paths.
+        result, rows, _ = run_samplesheet(self, T.EDITS_SKIP)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(rows[1][1], "ftp://example/SRR9984183_1.fastq.gz")
+
+        # fastq-dl names by run accession.
+        result, rows, _ = run_samplesheet(self, T.EDITS_FASTQDL)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        header, row = rows[0], rows[1]
+        self.assertEqual(row[header.index("fastq_1")],
+                         "results/ngs/fastq/SRR9984183_1.fastq.gz")
+
+        # --sample_names mapping overrides sample label and file prefix.
+        result, rows, _ = run_samplesheet(
+            self, (), extra_files={
+                "results/ngs/metadata/sample_names.tsv":
+                    "run_accession\tsample_name\tsample_label\n"
+                    "SRR9984183\tCUSTOMNAME\tliver\n",
+            })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        header, row = rows[0], rows[1]
+        self.assertEqual(row[header.index("sample")], "liver")
+        self.assertEqual(row[header.index("fastq_1")],
+                         "results/ngs/fastq/CUSTOMNAME_1.fastq.gz")
+
+        # rnaseq strandedness override.
+        edits = T.pipeline_edits("rnaseq") + [(
+            'nf_core_rnaseq_strandedness = "auto"',
+            'nf_core_rnaseq_strandedness = "reverse"',
+        )]
+        result, rows, _ = run_samplesheet(self, edits)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        header, row = rows[0], rows[1]
+        self.assertEqual(row[header.index("strandedness")], "reverse")
+
+        # Invalid sample_mapping_fields fails closed.
+        edits = [(MAPPING_TEST, 'sample_mapping_fields = "id"')]
+        result, rows, _ = run_samplesheet(self, edits)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(rows, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

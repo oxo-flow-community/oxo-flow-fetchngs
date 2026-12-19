@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+"""Executed offline branch tests for sra-tools conversion, fastq-dl and Aspera."""
+import gzip
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import port_testlib as T  # noqa: E402
+from test_branches_download import FASTERQ_STUB, PIGZ_STUB  # noqa: E402
+
+FASTQDL_STUB = r'''
+import json, os, sys
+argv = sys.argv[1:]
+with open(os.environ['STUB_LOG'], 'a', encoding='utf-8') as fh:
+    fh.write(json.dumps({'tool': 'fastq-dl', 'argv': argv, 'cwd': os.getcwd()}) + '\n')
+if os.environ.get('FASTQDL_FAIL') == '1':
+    sys.exit(1)
+opts = {}
+i = 0
+while i < len(argv):
+    if argv[i].startswith('--') and i + 1 < len(argv) and not argv[i + 1].startswith('-'):
+        opts[argv[i]] = argv[i + 1]; i += 2; continue
+    i += 1
+prefix = opts.get('--prefix', 'P')
+run = opts.get('--accession', 'R')
+outdir = opts.get('--outdir', '.')
+os.makedirs(outdir, exist_ok=True)
+for suffix in ('_1.fastq.gz', '_2.fastq.gz'):
+    with open(os.path.join(outdir, run + suffix), 'wb') as fh:
+        fh.write(('FQ:' + run + suffix + '\n').encode())
+with open(os.path.join(outdir, prefix + '-run-info.tsv'), 'w', encoding='utf-8') as fh:
+    fh.write('run\t%s\n' % run)
+if os.environ.get('FASTQDL_MERGERS') == '1':
+    with open(os.path.join(outdir, prefix + '-run-mergers.tsv'), 'w', encoding='utf-8') as fh:
+        fh.write('merger\t%s\n' % run)
+'''
+
+ASCLI_STUB = r"""
+import json, os, stat, sys
+argv = sys.argv[1:]
+with open(os.environ['STUB_LOG'], 'a', encoding='utf-8') as fh:
+    fh.write(json.dumps({
+        'tool': 'ascli', 'argv': argv,
+        'env': {'GEM_HOME': os.environ.get('GEM_HOME'),
+                'CONDA_PREFIX': os.environ.get('CONDA_PREFIX')},
+    }) + '\n')
+if argv[:2] == ['conf', 'ascp'] and 'install' in argv:
+    sdk = os.path.join(os.environ['HOME'], '.aspera', 'sdk')
+    os.makedirs(sdk, exist_ok=True)
+    if os.environ.get('ASCLI_NO_ASCP') != '1':
+        ascp_script = '''#!/usr/bin/env python3
+import json, os, sys
+argv = sys.argv[1:]
+with open(os.environ['STUB_LOG'], 'a', encoding='utf-8') as fh:
+    fh.write(json.dumps({'tool': 'ascp', 'argv': argv}) + '\\n')
+if os.environ.get('ASCP_FAIL') == '1':
+    sys.exit(1)
+url, out = argv[-2], argv[-1]
+base = url.split('/')[-1]
+with open(out, 'wb') as fh:
+    fh.write(('PAYLOAD:' + base + '\\n').encode())
+'''
+        path = os.path.join(sdk, 'ascp')
+        with open(path, 'w', encoding='utf-8') as fh:
+            fh.write(ascp_script)
+        os.chmod(path, 0o755)
+    if os.environ.get('ASCLI_NO_BYPASS') != '1':
+        with open(os.path.join(sdk, 'aspera_bypass_rsa.pem'), 'w', encoding='utf-8') as fh:
+            fh.write('BYPASS')
+sys.exit(0)
+"""
+
+FASTQ_BODY = b'@read\nACGT\n+\nIIII\n'
+
+
+class FasterqBranchTest(unittest.TestCase):
+    def install_stubs(self, tmp):
+        T.write_stub(tmp / "bin", "fasterq-dump", FASTERQ_STUB)
+        T.write_stub(tmp / "bin", "pigz", PIGZ_STUB)
+
+    def test_sratools_conversion_paired_single_sample_names_and_stale_cleanup(self):
+        cmd = T.debug_commands(T.EDITS_SRATOOLS)["sra_fastq_sratools_sra_SRR9984183"]
+        rows = [
+            T.download_row(id="SRX1_SRR1", run_accession="SRR1", single_end="false"),
+            T.download_row(id="SRX2_SRR2", run_accession="SRR2", single_end="true"),
+        ]
+        header = ["id", "run_accession", "single_end"]
+        with T.test_workdir() as tmp:
+            self.install_stubs(tmp)
+            T.write_runinfo_owned(tmp, "SRR9984183", rows, header)
+            T.write_tsv(
+                tmp / "results" / "ngs" / "metadata" / "sample_names.tsv",
+                [{"run_accession": "SRR1", "sample_name": "CUSTOM1", "sample_label": "x"}],
+                ["run_accession", "sample_name", "sample_label"],
+            )
+            for run in ("SRR1", "SRR2"):
+                d = tmp / "results" / "ngs" / "sra" / "SRR9984183" / run
+                d.mkdir(parents=True, exist_ok=True)
+                (d / (run + ".sra")).write_bytes(b"x")
+            stale = tmp / ".fd_SRR9984183_SRR1"
+            stale.mkdir()
+            (stale / "stale.fastq").write_text("stale")
+            result = T.run_rule(tmp, cmd, {"SINGLE_RUNS": "SRR2"})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            fastq = tmp / "results" / "ngs" / "fastq"
+            self.assertEqual(
+                sorted(p.name for p in fastq.glob("*.fastq.gz")),
+                ["CUSTOM1_1.fastq.gz", "CUSTOM1_2.fastq.gz", "SRX2_SRR2.fastq.gz"],
+            )
+            self.assertEqual(gzip.decompress((fastq / "CUSTOM1_1.fastq.gz").read_bytes()), FASTQ_BODY)
+            self.assertEqual(gzip.decompress((fastq / "SRX2_SRR2.fastq.gz").read_bytes()), FASTQ_BODY)
+            self.assertFalse((fastq / "CUSTOM1.fastq.gz").exists())
+            self.assertEqual(list(tmp.glob(".fd_*")), [])
+            calls = T.read_calls(tmp, "fasterq-dump")
+            self.assertEqual(len(calls), 2)
+            by_run = {c["argv"][-1].rsplit("/", 1)[-1]: c for c in calls}
+            paired = by_run["SRR1"]
+            for token in ("--split-files", "--include-technical", "--threads", "2",
+                          "--outfile", "CUSTOM1.fastq"):
+                self.assertIn(token, paired["argv"])
+            self.assertTrue(os.path.isabs(paired["argv"][-1]))
+            self.assertTrue(paired["argv"][-1].endswith("/results/ngs/sra/SRR9984183/SRR1"))
+            self.assertTrue(os.path.realpath(paired["cwd"]).startswith(
+                os.path.realpath(str(tmp)) + os.sep + ".fd_"))
+            single = by_run["SRR2"]
+            self.assertIn("SRX2_SRR2.fastq", single["argv"])
+            self.assertNotIn("CUSTOM1", single["argv"])
+
+    def test_fallback_filters_linked_rows_and_missing_prefetch_fails(self):
+        cmd = T.debug_commands()["sra_fastq_sratools_fallback_sra_SRR9984183"]
+        rows = [
+            T.download_row(
+                id="SRX1_SRR1", run_accession="SRR1", single_end="false",
+                fastq_1="ftp://example/SRR1.fastq.gz",
+            ),
+            T.download_row(id="SRX2_SRR2", run_accession="SRR2", single_end="false"),
+        ]
+        with T.test_workdir() as tmp:
+            self.install_stubs(tmp)
+            T.write_runinfo_owned(tmp, "SRR9984183", rows, T.DOWNLOAD_HEADER)
+            d = tmp / "results" / "ngs" / "sra" / "SRR9984183" / "SRR2"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "SRR2.sra").write_bytes(b"x")
+            result = T.run_rule(tmp, cmd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = T.read_calls(tmp, "fasterq-dump")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["argv"][-1].rsplit("/", 1)[-1], "SRR2")
+            fastq = tmp / "results" / "ngs" / "fastq"
+            self.assertEqual(
+                sorted(p.name for p in fastq.glob("*.fastq.gz")),
+                ["SRX2_SRR2_1.fastq.gz", "SRX2_SRR2_2.fastq.gz"],
+            )
+
+        # Missing prefetch directory is a hard failure, not a silent skip.
+        with T.test_workdir() as tmp:
+            self.install_stubs(tmp)
+            rows_only = [T.download_row(id="SRX2_SRR2", run_accession="SRR2", single_end="false")]
+            T.write_runinfo_owned(tmp, "SRR9984183", rows_only, T.DOWNLOAD_HEADER)
+            result = T.run_rule(tmp, cmd)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("prefetched SRA directory", result.stderr)
+
+    def test_dbgap_certificate_reaches_fasterq_dump(self):
+        rows = [T.download_row(id="SRX1_SRR1", run_accession="SRR1", single_end="false")]
+        for edits, flag, value in (
+            (T.EDITS_DBGAP_NGC, "--ngc", "dummy.ngc"),
+            (T.EDITS_DBGAP_JWT, "--perm", "dummy.jwt"),
+        ):
+            cmd = T.debug_commands(edits)["sra_fastq_sratools_dbgap_sra_SRR9984183"]
+            cmd = cmd.replace('"***"', '"%s"' % value)
+            with T.test_workdir() as tmp:
+                self.install_stubs(tmp)
+                T.write_runinfo_owned(tmp, "SRR9984183", rows, T.DOWNLOAD_HEADER)
+                d = tmp / "results" / "ngs" / "sra" / "SRR9984183" / "SRR1"
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "SRR1.sra").write_bytes(b"x")
+                result = T.run_rule(tmp, cmd)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                argv = T.read_calls(tmp, "fasterq-dump")[0]["argv"]
+                idx = argv.index(flag)
+                self.assertEqual(argv[idx + 1], value)
+
+
+class FastqdlBranchTest(unittest.TestCase):
+    def install_stub(self, tmp):
+        T.write_stub(tmp / "bin", "fastq-dl", FASTQDL_STUB)
+
+    def test_fastqdl_partitions_rows_extra_args_and_metadata_moves(self):
+        cmd = T.debug_commands(T.EDITS_FASTQDL)["sra_fastq_fastqdl_sra_SRR9984183"]
+        rows = [
+            T.download_row(
+                id="SRX1_SRR1", run_accession="SRR1",
+                fastq_1="ftp://example/SRR1.fastq.gz",
+            ),
+            T.download_row(
+                id="SRX2_SRR2", run_accession="SRR2",
+                fastq_aspera="fasp.example:/v/SRR2_1.fastq.gz;fasp.example:/v/SRR2_2.fastq.gz",
+            ),
+            T.download_row(id="SRX3_SRR3", run_accession="SRR3"),
+            T.download_row(id="SRX4_SRR4", run_accession="", fastq_1="ftp://example/x.fastq.gz"),
+        ]
+        header = ["id", "run_accession", "fastq_1", "fastq_aspera"]
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            T.write_runinfo_owned(tmp, "SRR9984183", rows, header)
+            result = T.run_rule(tmp, cmd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = T.read_calls(tmp, "fastq-dl")
+            self.assertEqual(len(calls), 2)
+            by_run = {c["argv"][c["argv"].index("--accession") + 1]: c["argv"] for c in calls}
+            self.assertEqual(sorted(by_run), ["SRR1", "SRR2"])
+            for run, argv in by_run.items():
+                self.assertIn("--protocol", argv)
+                self.assertEqual(argv[argv.index("--protocol") + 1], "https")
+                self.assertEqual(argv[argv.index("--cpus") + 1], "2")
+                self.assertEqual(argv[argv.index("--outdir") + 1], ".")
+            self.assertEqual(by_run["SRR1"][by_run["SRR1"].index("--prefix") + 1], "SRX1_SRR1")
+            fastq = tmp / "results" / "ngs" / "fastq"
+            self.assertEqual(
+                sorted(p.name for p in fastq.glob("*.fastq.gz")),
+                ["SRR1_1.fastq.gz", "SRR1_2.fastq.gz", "SRR2_1.fastq.gz", "SRR2_2.fastq.gz"],
+            )
+            meta = tmp / "results" / "ngs" / "metadata"
+            self.assertEqual(
+                sorted(p.name for p in meta.glob("*-run-info.tsv")),
+                ["SRX1_SRR1-run-info.tsv", "SRX2_SRR2-run-info.tsv"],
+            )
+            self.assertEqual((fastq / "SRR1_1.fastq.gz").read_bytes(), b"FQ:SRR1_1.fastq.gz\n")
+            self.assertEqual(list(tmp.glob(".fdl_*")), [])
+
+    def test_fastqdl_without_extra_args_optional_mergers_and_failure(self):
+        cmd = T.debug_commands(T.EDITS_FASTQDL_NOARGS)["sra_fastq_fastqdl_sra_SRR9984183"]
+        rows = [T.download_row(id="SRX1_SRR1", run_accession="SRR1", fastq_1="ftp://example/a.fastq.gz")]
+        header = ["id", "run_accession", "fastq_1", "fastq_aspera"]
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            T.write_runinfo_owned(tmp, "SRR9984183", rows, header)
+            result = T.run_rule(tmp, cmd, {"FASTQDL_MERGERS": "1"})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            argv = T.read_calls(tmp, "fastq-dl")[0]["argv"]
+            self.assertNotIn("--protocol", argv)
+            meta = tmp / "results" / "ngs" / "metadata"
+            self.assertTrue((meta / "SRX1_SRR1-run-info.tsv").is_file())
+            self.assertTrue((meta / "SRX1_SRR1-run-mergers.tsv").is_file())
+
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            T.write_runinfo_owned(tmp, "SRR9984183", rows, header)
+            stale = tmp / ".fdl_SRR9984183_SRR1"
+            stale.mkdir()
+            (stale / "stale.fastq.gz").write_bytes(b"stale")
+            result = T.run_rule(tmp, cmd, {"FASTQDL_FAIL": "1"})
+            self.assertNotEqual(result.returncode, 0)
+            # Pre-clean removes stale files left by a previous failed attempt.
+            self.assertFalse((stale / "stale.fastq.gz").exists())
+            # A retry succeeds without leaking stale/temp files.
+            T.clear_calls(tmp)
+            result = T.run_rule(tmp, cmd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            fastq = tmp / "results" / "ngs" / "fastq"
+            self.assertEqual(
+                sorted(p.name for p in fastq.glob("*.fastq.gz")),
+                ["SRR1_1.fastq.gz", "SRR1_2.fastq.gz"],
+            )
+            self.assertFalse((fastq / "stale.fastq.gz").exists())
+            self.assertEqual(list(tmp.glob(".fdl_*")), [])
+
+
+class AsperaBranchTest(unittest.TestCase):
+    def install_stub(self, tmp):
+        T.write_stub(tmp / "bin", "ascli", ASCLI_STUB)
+
+    def test_aspera_paired_single_md5_rerun_and_errors(self):
+        cmd = T.debug_commands(T.EDITS_ASPERA)["sra_fastq_aspera_sra_SRR9984183"]
+        f1 = "fasp.example:/vol1/SRR1_1.fastq.gz"
+        f2 = "fasp.example:/vol1/SRR1_2.fastq.gz"
+        f3 = "fasp.example:/vol1/SRR2.fastq.gz"
+        rows = [
+            T.download_row(
+                id="SRX1_SRR1", run_accession="SRR1",
+                fastq_aspera=f1 + ";" + f2,
+                md5_1=T.md5_hex(T.payload_for(f1)),
+                md5_2=T.md5_hex(T.payload_for(f2)), single_end="false",
+            ),
+            T.download_row(
+                id="SRX2_SRR2", run_accession="SRR2", fastq_aspera=f3,
+                md5_1=T.md5_hex(T.payload_for(f3)), single_end="true",
+            ),
+            T.download_row(id="SRX3_SRR3", run_accession="SRR3", single_end="true"),
+        ]
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            T.write_runinfo_owned(tmp, "SRR9984183", rows, T.DOWNLOAD_HEADER)
+            result = T.run_rule(tmp, cmd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            fastq = tmp / "results" / "ngs" / "fastq"
+            expected = {
+                "SRX1_SRR1_1.fastq.gz": T.payload_for(f1),
+                "SRX1_SRR1_2.fastq.gz": T.payload_for(f2),
+                "SRX2_SRR2.fastq.gz": T.payload_for(f3),
+            }
+            self.assertEqual(sorted(p.name for p in fastq.glob("*.fastq.gz")), sorted(expected))
+            for name, payload in expected.items():
+                self.assertEqual((fastq / name).read_bytes(), payload)
+            self.assertEqual(len(list((fastq / "md5").glob("*.md5"))), 3)
+            self.assertEqual(len(T.read_calls(tmp, "ascli")), 1)
+            ascp = T.read_calls(tmp, "ascp")
+            self.assertEqual(len(ascp), 3)
+            argv = ascp[0]["argv"]
+            for token in ("-QT", "-l", "300m", "-P33001", "-i"):
+                self.assertIn(token, argv)
+            self.assertTrue(argv[argv.index("-i") + 1].endswith("aspera_bypass_rsa.pem"))
+            self.assertTrue(any(a.startswith("era-fasp@fasp.example:") for a in argv))
+
+            # Rerun: SDK + valid md5 outputs mean no ascli/ascp call.
+            T.clear_calls(tmp)
+            result = T.run_rule(tmp, cmd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(T.read_calls(tmp, "ascli"), [])
+            self.assertEqual(T.read_calls(tmp, "ascp"), [])
+
+            # Corrupt one output: exactly one ascp re-download repairs it.
+            (fastq / "SRX1_SRR1_2.fastq.gz").write_bytes(b"bad")
+            T.clear_calls(tmp)
+            result = T.run_rule(tmp, cmd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(T.read_calls(tmp, "ascp")), 1)
+            self.assertEqual((fastq / "SRX1_SRR1_2.fastq.gz").read_bytes(), expected["SRX1_SRR1_2.fastq.gz"])
+
+        # Error branches: missing SDK binary, missing bypass key and md5 mismatch.
+        for env_flag, needle in (
+            ("ASCLI_NO_ASCP", "ascp not found"),
+            ("ASCLI_NO_BYPASS", "Bypass key not found"),
+        ):
+            with T.test_workdir() as tmp:
+                self.install_stub(tmp)
+                T.write_runinfo_owned(tmp, "SRR9984183", rows, T.DOWNLOAD_HEADER)
+                result = T.run_rule(tmp, cmd, {env_flag: "1"})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(needle, result.stderr)
+        bad = [T.download_row(
+            id="SRX1_SRR1", run_accession="SRR1", fastq_aspera=f3,
+            md5_1="0" * 32, single_end="true",
+        )]
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            T.write_runinfo_owned(tmp, "SRR9984183", bad, T.DOWNLOAD_HEADER)
+            result = T.run_rule(tmp, cmd)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("FAILED", result.stdout + result.stderr)
+
+    def gem_home_for(self, cmd, env_extra):
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            T.write_runinfo_owned(tmp, "SRR9984183", [], T.DOWNLOAD_HEADER)
+            result = T.run_rule(tmp, cmd, env_extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = T.read_calls(tmp, "ascli")
+            self.assertEqual(len(calls), 1)
+            return calls[0]["env"]["GEM_HOME"]
+
+    def test_aspera_gem_home_preserved_prefix_fallback_and_mutation(self):
+        cmd = T.debug_commands(T.EDITS_ASPERA)["sra_fastq_aspera_sra_SRR9984183"]
+        prefix = "/tmp/fake-conda-prefix"
+        # (a) A preset GEM_HOME (conda activation) is preserved.
+        self.assertEqual(
+            self.gem_home_for(cmd, {"GEM_HOME": "/tmp/preset-gems", "CONDA_PREFIX": prefix}),
+            "/tmp/preset-gems",
+        )
+        # (b) Unset GEM_HOME resolves to $CONDA_PREFIX/share/rubygems.
+        self.assertEqual(
+            self.gem_home_for(cmd, {"GEM_HOME": None, "CONDA_PREFIX": prefix}),
+            prefix + "/share/rubygems",
+        )
+        # (c) Without a conda prefix, keep the upstream image fallback path.
+        self.assertEqual(
+            self.gem_home_for(cmd, {"GEM_HOME": None, "CONDA_PREFIX": None}),
+            "/usr/local/share/rubygems",
+        )
+        # Mutation self-test: reverting to the upstream-only export breaks (b).
+        old_block = (
+            'if [ -z "${GEM_HOME:-}" ]; then\n'
+            '    export GEM_HOME="${CONDA_PREFIX:-/usr/local}/share/rubygems"\n'
+            'fi'
+        )
+        mutated = T.debug_commands_mutated([
+            ('download_method = { default = "ftp"',
+             'download_method = { default = "aspera"'),
+            (old_block, 'export GEM_HOME="${GEM_HOME:-/usr/local/share/rubygems}"'),
+        ])
+        mutated_cmd = mutated["sra_fastq_aspera_sra_SRR9984183"]
+        mutated_home = self.gem_home_for(
+            mutated_cmd, {"GEM_HOME": None, "CONDA_PREFIX": prefix}
+        )
+        self.assertEqual(mutated_home, "/usr/local/share/rubygems")
+        with self.assertRaises(AssertionError):
+            self.assertEqual(mutated_home, prefix + "/share/rubygems")
+
+
+if __name__ == "__main__":
+    unittest.main()

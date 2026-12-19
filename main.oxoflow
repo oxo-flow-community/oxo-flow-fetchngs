@@ -36,9 +36,9 @@
 #
 # `--download_method aws` is NOT ported: it stages per-run `s3://` objects
 # with Nextflow's S3 filesystem and falls back per run when the object is
-# missing; oxo-flow rules would need a pinned sra-tools+aws-cli image and a
-# per-run S3 existence manifest. The exclusion is documented in README.md and
-# metadata.json instead of silently dropping it.
+# missing; oxo-flow rules would need a pinned sra-tools+aws-cli environment
+# and a per-run S3 existence manifest. The exclusion is documented in
+# README.md and metadata.json instead of silently dropping it.
 #
 # The nf-core boilerplate (versions.yml collection) stays excluded — see the
 # fidelity table in README.md. The upstream PIPELINE_COMPLETION
@@ -50,8 +50,9 @@
 #
 # Cluster compatibility: rules carry no `localrule = true` (the cluster
 # path rejects local rules and every rule's inputs/outputs live on the
-# shared workdir), and container environments use Singularity directives
-# (`singularity = "docker://..."`).
+# shared workdir). Every rule declares a content-addressed conda environment
+# under envs/ (bioconda/conda-forge pins of the upstream nf-core/fetchngs
+# module environments); no container runtime is required.
 
 [workflow]
 name = "fetchngs"
@@ -299,7 +300,8 @@ threads = 1
 memory = "1G"
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/python:3.13.7"
+# Python 3.13.7 + coreutils/sed (upstream python:3.13.7 module env).
+conda = "envs/python313.yaml"
 
 # ---------------------------------------------------------------------------
 # Metadata fetch (upstream SRA_IDS_TO_RUNINFO)
@@ -315,8 +317,8 @@ output = ["{config.out_dir}/ngs/metadata/{sample}.runinfo.tsv"]
 when = 'wildcard.group == "sra"'
 shell = """
 set -eu
-# Per-sample temp file: the container workdir is shared across concurrent
-# rules, and a fixed `id.txt` let parallel id rules clobber each other
+# Per-sample temp file: the shared workdir is used by concurrent rules, and
+# a fixed `id.txt` let parallel id rules clobber each other
 # (live: all three runinfo tsvs held the same id's row).
 id_file=".id_{sample}.txt"
 trap 'rm -f "$id_file"' EXIT
@@ -340,9 +342,9 @@ memory = "6G"
 time_limit = "4h"
 
 [rules.environment]
-# Upstream 2.0.0 SRA_IDS_TO_RUNINFO: Python 3.13.7 (the 3.9 image's cgi
-# module is gone)
-singularity = "docker://quay.io/biocontainers/python:3.13.7"
+# Upstream 2.0.0 SRA_IDS_TO_RUNINFO: Python 3.13.7 (the 3.9 environment's
+# cgi module is gone)
+conda = "envs/python313.yaml"
 
 # ---------------------------------------------------------------------------
 # Parse run info, create file with FTP links (upstream SRA_RUNINFO_TO_FTP)
@@ -361,7 +363,7 @@ memory = "6G"
 time_limit = "4h"
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/python:3.9--1"
+conda = "envs/python39.yaml"
 
 # ---------------------------------------------------------------------------
 # Run ownership / duplicate collapsing (upstream `.unique()` on the resolved
@@ -388,7 +390,7 @@ threads = 1
 memory = "100M"
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/python:3.9--1"
+conda = "envs/python39.yaml"
 
 [[rules]]
 name = "sra_apply_ownership"
@@ -407,7 +409,7 @@ threads = 1
 memory = "100M"
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/python:3.9--1"
+conda = "envs/python39.yaml"
 
 # ---------------------------------------------------------------------------
 # --sample_names: names, NCBI GEO lookup and report (upstream
@@ -452,7 +454,7 @@ memory = "6G"
 time_limit = "4h"
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/python:3.13.7"
+conda = "envs/python313.yaml"
 
 # ---------------------------------------------------------------------------
 # FastQ download via FTP (upstream SRA_FASTQ_FTP, download_method = 'ftp')
@@ -543,9 +545,9 @@ memory = "1G"
 time_limit = "4h"
 
 [rules.environment]
-# Seqera Wave image bundling gzip 1.14 + wget 1.25.0 (DNS-resolution fix);
-# md5sum comes from the image's coreutils, as before.
-singularity = "docker://community.wave.seqera.io/library/gzip_wget:041a8ba200c3fa3f"
+# Conda env with gzip 1.14 + wget 1.25.0 + coreutils (the upstream
+# gzip_wget module environment pins).
+conda = "envs/gzip-wget.yaml"
 
 # ---------------------------------------------------------------------------
 # SRA-tools download path (upstream CUSTOM_SRATOOLSNCBISETTINGS +
@@ -636,8 +638,8 @@ memory = "2G"
 time_limit = "4h"
 
 [rules.environment]
-# Upstream 2.0.0 SRATOOLS_PREFETCH Wave image: sra-tools 3.2.1 + curl 8.14.1
-singularity = "docker://community.wave.seqera.io/library/sra-tools_curl:c1e36977de327cd2"
+# Upstream 2.0.0 SRATOOLS_PREFETCH environment: sra-tools 3.2.1 + curl 8.14.1
+conda = "envs/sra-tools-curl.yaml"
 
 # ---------------------------------------------------------------------------
 # fasterq-dump + pigz (upstream SRATOOLS_FASTERQDUMP, download_method =
@@ -652,7 +654,7 @@ singularity = "docker://community.wave.seqera.io/library/sra-tools_curl:c1e36977
 # the '.'-in-path bug (ncbi/sra-tools#865) — then pigz. Files land in
 # ngs/fastq/ and the samplesheet references the actual per-branch file names
 # (see sra_to_samplesheet). fasterq-dump runs in a per-run temp dir so
-# concurrent rule instances in the shared container workdir cannot cross-talk.
+# concurrent rule instances in the shared workdir cannot cross-talk.
 # Same no-outputs convention as sra_fastq_ftp: the produced file set is
 # data-dependent.
 # ---------------------------------------------------------------------------
@@ -673,7 +675,7 @@ mkdir -p "$fastq_dir"
 
 # fasterq-dump runs from a per-run temp dir, so the prefetch path and the
 # output directory must be absolute before the subshell changes directory
-# (out_dir is relative in the container workdir).
+# (out_dir is relative in the shared workdir).
 case "$sra_dir" in
     /*) ;;
     *) sra_dir="$PWD/$sra_dir" ;;
@@ -740,8 +742,8 @@ memory = "8G"
 time_limit = "4h"
 
 [rules.environment]
-# Upstream 2.0.0 Seqera Wave image: sra-tools 3.2.1 + pigz 2.8
-singularity = "docker://community.wave.seqera.io/library/sra-tools_pigz:dd7a0b6dd85ec25a"
+# Upstream 2.0.0 SRATOOLS_FASTERQDUMP environment: sra-tools 3.2.1 + pigz 2.8
+conda = "envs/sra-tools-pigz.yaml"
 
 # ---------------------------------------------------------------------------
 # fastq-dl download path (upstream FASTQDL module, download_method =
@@ -778,6 +780,16 @@ tsv="{input}"
 fastq_dir="{config.out_dir}/ngs/fastq"
 meta_dir="{config.out_dir}/ngs/metadata"
 mkdir -p "$fastq_dir" "$meta_dir"
+# fastq-dl runs from a per-run temp dir, so resolve the move targets before
+# the subshell changes directory (out_dir may be relative to the workdir).
+case "$fastq_dir" in
+    /*) ;;
+    *) fastq_dir="$PWD/$fastq_dir" ;;
+esac
+case "$meta_dir" in
+    /*) ;;
+    *) meta_dir="$PWD/$meta_dir" ;;
+esac
 
 # Resolve column indices from the header (default ENA metadata fields)
 header=$(head -n 1 "$tsv")
@@ -803,6 +815,9 @@ tail -n +2 "$tsv" | while read -r line; do
         continue
     fi
     d=".fdl_{sample}_${run}"
+    # A failed attempt may leave a partial temp dir behind; start clean so
+    # engine retries cannot mix stale files into the output.
+    rm -rf "$d"
     mkdir -p "$d"
     (
         cd "$d"
@@ -833,7 +848,7 @@ time_limit = "4h"
 
 [rules.environment]
 # Upstream 2.0.0 FASTQDL pin (nf-core module update, fastq-dl 4.0.1)
-singularity = "docker://community.wave.seqera.io/library/fastq-dl:4.0.1--0758300a069ba945"
+conda = "envs/fastq-dl.yaml"
 
 # ---------------------------------------------------------------------------
 # Per-run sra-tools fallback (upstream SRA workflow `branch`, download_method
@@ -873,7 +888,7 @@ memory = "2G"
 time_limit = "4h"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/sra-tools_curl:c1e36977de327cd2"
+conda = "envs/sra-tools-curl.yaml"
 
 [[rules]]
 name = "sra_fastq_sratools_fallback"
@@ -891,7 +906,7 @@ memory = "8G"
 time_limit = "4h"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/sra-tools_pigz:dd7a0b6dd85ec25a"
+conda = "envs/sra-tools-pigz.yaml"
 
 # ---------------------------------------------------------------------------
 # dbGaP branch (upstream --dbgap_key, download_method = 'sratools' +
@@ -921,7 +936,7 @@ memory = "2G"
 time_limit = "4h"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/sra-tools_curl:c1e36977de327cd2"
+conda = "envs/sra-tools-curl.yaml"
 
 [[rules]]
 name = "sra_fastq_sratools_dbgap"
@@ -939,17 +954,18 @@ memory = "8G"
 time_limit = "4h"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/sra-tools_pigz:dd7a0b6dd85ec25a"
+conda = "envs/sra-tools-pigz.yaml"
 
 # ---------------------------------------------------------------------------
 # Aspera download path (upstream ASPERA_CLI, download_method = 'aspera')
 #
-# Downloads via the ENA fasp links with the Aspera CLI shipped in the pinned
-# biocontainer (anonymous `era-fasp` user — no credentials; the image is the
-# same upstream uses). Upstream 2.0.0 update (PR 418): aspera-cli 4.28.0.
-# The image does not bundle the ascp client — the command bootstraps it at
-# runtime via `ascli conf ascp install` (the upstream per-process script
-# header, executed once per rule here), so the compute node needs outbound
+# Downloads via the ENA fasp links with the Aspera CLI from the pinned
+# `aspera-cli` conda env (anonymous `era-fasp` user — no credentials; same
+# upstream module environment). Upstream 2.0.0 update (PR 418):
+# aspera-cli 4.28.0. The package carries the `ascli` CLI but not the ascp
+# client — the command bootstraps ascp at runtime via
+# `ascli conf ascp install` (the upstream per-process script header,
+# executed once per rule here), so the compute node needs outbound
 # internet. The RSA bypass key now ships next to the installed ascp binary
 # inside the SDK directory (the 1.13.0 `assets/aspera_bypass_rsa.pem` asset
 # is gone); upstream locates it via `$(dirname "$ASCP")`. ascp args
@@ -971,10 +987,14 @@ when = 'wildcard.group == "sra" && !config.skip_download && config.download_meth
 shell = """
 set -eu
 
-# Upstream ASPERA_CLI 2.0.0 script header: the 4.28.0 image does not ship
+# Upstream ASPERA_CLI 2.0.0 script header: the 4.28.0 package does not ship
 # ascp; download it at runtime (idempotent) and locate the binary. The RSA
 # bypass key is installed next to ascp in the SDK directory.
-export GEM_HOME="${GEM_HOME:-/usr/local/share/rubygems}"
+# Conda activation exports GEM_HOME=<env>/share/rubygems; keep it, and if
+# invoked unactivated point at the prefix's gem dir (upstream image fallback).
+if [ -z "${GEM_HOME:-}" ]; then
+    export GEM_HOME="${CONDA_PREFIX:-/usr/local}/share/rubygems"
+fi
 if [ ! -w "${HOME:-/}" ]; then
     export HOME=$(mktemp -d)
 fi
@@ -1054,9 +1074,9 @@ time_limit = "4h"
 
 [rules.environment]
 # Upstream 2.0.0 aspera-cli pin (bioconda::aspera-cli=4.28.0). ascp itself
-# arrives at runtime via the script header above — the image only carries the
-# ascli bootstrapper.
-singularity = "docker://quay.io/biocontainers/aspera-cli:4.28.0--hdfd78af_0"
+# arrives at runtime via the script header above — the conda env carries the
+# real ascli CLI gem and its Ruby closure.
+conda = "envs/aspera-cli.yaml"
 
 # ---------------------------------------------------------------------------
 # Per-run FTP fallback for the aspera method (upstream SRA workflow
@@ -1086,8 +1106,8 @@ memory = "12G"
 time_limit = "4h"
 
 [rules.environment]
-# Same Seqera Wave gzip+wget image as sra_fastq_ftp
-singularity = "docker://community.wave.seqera.io/library/gzip_wget:041a8ba200c3fa3f"
+# Same gzip+wget conda env as sra_fastq_ftp
+conda = "envs/gzip-wget.yaml"
 
 # ---------------------------------------------------------------------------
 # Auto-create samplesheet + id mappings (upstream SRA_TO_SAMPLESHEET in
@@ -1130,7 +1150,7 @@ threads = 1
 memory = "100M"
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/python:3.9--1"
+conda = "envs/python39.yaml"
 
 # ---------------------------------------------------------------------------
 # Merge per-id samplesheets into the final samplesheet
@@ -1175,6 +1195,10 @@ done | LC_ALL=C sort >> "$out"
 threads = 1
 memory = "1G"
 
+[rules.environment]
+# coreutils for head/tail/sort/cat/mkdir/tr (no system backend).
+conda = "envs/coreutils.yaml"
+
 # ---------------------------------------------------------------------------
 # Merge per-id mappings into id_mappings.csv
 # (upstream `collectFile(name:'id_mappings.csv', storeDir: outdir/ngs/samplesheet)`)
@@ -1213,6 +1237,10 @@ done | LC_ALL=C sort >> "$out"
 threads = 1
 memory = "1G"
 
+[rules.environment]
+# Same coreutils env as combine_samplesheets (no system backend).
+conda = "envs/coreutils.yaml"
+
 # ---------------------------------------------------------------------------
 # MultiQC config with sample name mappings (upstream MULTIQC_MAPPINGS_CONFIG)
 # ---------------------------------------------------------------------------
@@ -1235,7 +1263,7 @@ memory = "6G"
 time_limit = "4h"
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/python:3.9--1"
+conda = "envs/python39.yaml"
 
 # ---------------------------------------------------------------------------
 # PRIDE fetch (upstream PRIDE_FETCH: PRIDEPY_STREAMFILESMETADATA +
@@ -1279,7 +1307,7 @@ memory = "6G"
 time_limit = "4h"
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/pridepy:0.0.16--pyhdfd78af_0"
+conda = "envs/pridepy.yaml"
 
 [[rules]]
 name = "pride_download"
@@ -1322,5 +1350,5 @@ memory = "6G"
 time_limit = "4h"
 
 [rules.environment]
-# Upstream PRIDEPY_DOWNLOADFILE Wave image (pridepy 0.0.16)
-singularity = "docker://community.wave.seqera.io/library/pridepy:0.0.16--561de450e6cb976f"
+# Upstream PRIDEPY_DOWNLOADFILE environment (pridepy 0.0.16)
+conda = "envs/pridepy.yaml"

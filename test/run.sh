@@ -4,9 +4,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OXO=${OXO:-oxo-flow}
+export OXO
 
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
+# Fresh state: engine's freshness gate skips rules whose outputs already
+# exist; results/ and .oxo-flow are gitignored leftovers from live runs.
+rm -rf results .oxo-flow logs
 
 fail_if_match() {  # <pattern> <file>: fail when pattern is present
     if grep -q -- "$1" "$2"; then
@@ -27,11 +31,16 @@ if grep -nE '^[[:space:]]*(on_complete|on_error|on_success|on_failure|pre_exec)[
     exit 1
 fi
 
-echo "==> container environments use singularity (no docker directives)"
-if grep -nE '^[[:space:]]*docker[[:space:]]*=' main.oxoflow; then
-    echo "docker environment directive found; use singularity = \"docker://...\" for the cluster runtime" >&2
+echo "==> no container directives; every rule uses a pinned conda env"
+# All rules and gated branches converted to content-addressed conda envs.
+container_hits=$(grep -nHE '^[[:space:]]*(docker|singularity|container)[[:space:]]*[:=]|docker://|singularity[[:space:]]*[:=]|quay\.io|biocontainers|wave\.seqera' \
+    main.oxoflow envs/*.yaml scripts/* 2>/dev/null || true)
+if [ -n "$container_hits" ]; then
+    echo "container directives/references remain:"
+    echo "$container_hits"
     exit 1
 fi
+python3 test/env_pin_audit.py
 
 echo "==> validate"
 "$OXO" validate main.oxoflow
@@ -39,7 +48,7 @@ echo "==> validate"
 echo "==> lint (warnings are acceptable, errors are not)"
 "$OXO" lint main.oxoflow
 
-echo "==> helper scripts: offline tests and syntax checks"
+echo "==> helper + env + executed branch tests (offline; no conda needed)"
 python3 -m unittest discover -s test -p 'test_*.py'
 python3 -I scripts/sra_ids_to_runinfo.py --self-test
 python3 -I scripts/sra_ncbi_lookup.py --self-test
@@ -77,8 +86,21 @@ grep -q "results/ngs/fastq" "$tmpdir/dry-default.txt"
 grep -q "results/ngs/samplesheet/samplesheet.csv" "$tmpdir/dry-default.txt"
 grep -q ".fetchngs/sra_ids.txt" "$tmpdir/dry-default.txt"
 grep -q ".fetchngs/pride_ids.txt" "$tmpdir/dry-default.txt"
-grep -q "env=singularity" "$tmpdir/dry-default.txt"
+grep -q "env=conda" "$tmpdir/dry-default.txt"
+fail_if_match "env=singularity" "$tmpdir/dry-default.txt"
 fail_if_match "env=docker" "$tmpdir/dry-default.txt"
+fail_if_match "env=system" "$tmpdir/dry-default.txt"
+# Every planned rule reports env=conda (no container/system backend left).
+python3 - "$tmpdir/dry-default.txt" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+plan = re.search(r"Plan: would run: (\d+)", text)
+assert plan, "plan headline missing"
+envs = re.findall(r"^\s+env=(.+)$", text, re.MULTILINE)
+assert envs, "no env lines in dry-run"
+assert set(envs) == {"conda"}, sorted(set(envs))
+assert len(envs) == int(plan.group(1)), (len(envs), plan.group(1))
+PY
 # upstream 2.0.0 routes link-less runs to sra-tools under every method: the
 # per-run fallback is on by default
 grep -q "sra_prefetch_fallback_sra_SRR9984183" "$tmpdir/dry-default.txt"
@@ -109,12 +131,16 @@ grep -q "ngs/samplesheet/sample_names_report.tsv" "$tmpdir/dry-names.txt"
 grep -q "sra_sample_names" "$tmpdir/dry-names-skip.txt"
 
 echo "==> dry-run: nf-core samplesheet targets and download methods"
-for pipeline in mag detaxizer viralmetagenome; do
+for pipeline in ampliseq atacseq detaxizer mag metatdenovo rnaseq sarek taxprofiler viralmetagenome viralrecon; do
     "$OXO" dry-run main.oxoflow --nf_core_pipeline "$pipeline" > "$tmpdir/dry-$pipeline.txt" 2>&1
     grep -q "sra_to_samplesheet_sra_SRR9984183" "$tmpdir/dry-$pipeline.txt"
 done
 "$OXO" dry-run main.oxoflow --download_method sratools > "$tmpdir/dry-sratools.txt" 2>&1
 grep -q "sra_prefetch_sra_SRR9984183" "$tmpdir/dry-sratools.txt"
+"$OXO" dry-run main.oxoflow --download_method sratools --dbgap_key dummy.ngc > "$tmpdir/dry-dbgap.txt" 2>&1
+grep -q "sra_prefetch_dbgap_sra_SRR9984183" "$tmpdir/dry-dbgap.txt"
+grep -q "sra_fastq_sratools_dbgap_sra_SRR9984183" "$tmpdir/dry-dbgap.txt"
+fail_if_match "sra_prefetch_sra_SRR9984183" "$tmpdir/dry-dbgap.txt"
 "$OXO" dry-run main.oxoflow --download_method aspera > "$tmpdir/dry-aspera.txt" 2>&1
 grep -q "sra_fastq_aspera_sra_SRR9984183" "$tmpdir/dry-aspera.txt"
 "$OXO" dry-run main.oxoflow --download_method fastq-dl extra_fastqdl_args='--protocol https' > "$tmpdir/dry-fastqdl.txt" 2>&1

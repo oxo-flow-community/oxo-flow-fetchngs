@@ -1,0 +1,13 @@
+# coreutils for the bash-only aggregation rules.
+# Replaces the unversioned system backend used by combine_samplesheets
+# and combine_mappings (head/tail/sort/cat/mkdir/tr from coreutils).
+name: coreutils
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - _openmp_mutex=4.5
+  - coreutils=9.12
+  - libgcc=16.2.0
+  - libgomp=16.2.0
