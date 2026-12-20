@@ -406,23 +406,21 @@ class AsperaBranchTest(unittest.TestCase):
         new_block = '''if [ ! -d "${HOME}/.aspera/sdk" ]; then
     mkdir -p "${HOME}/.aspera"
     sdk_lock="${HOME}/.aspera/.ascp-install.lock"
-    while ! mkdir "$sdk_lock" 2>/dev/null; do
-        if [ -f "$sdk_lock/pid" ]; then
-            holder=$(cat "$sdk_lock/pid" 2>/dev/null || true)
-            if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
-                rm -rf "$sdk_lock"
-                continue
+    waits=0
+    while [ ! -d "${HOME}/.aspera/sdk" ]; do
+        if mkdir "$sdk_lock" 2>/dev/null; then
+            trap 'rm -rf "$sdk_lock"' EXIT
+            if [ ! -d "${HOME}/.aspera/sdk" ]; then
+                ascli conf ascp install 1>&2
             fi
+            rm -rf "$sdk_lock"
+            trap - EXIT
+            break
         fi
+        waits=$((waits + 1))
+        [ "$waits" -lt 600 ] || { echo "ERROR: timed out waiting for concurrent ascp SDK install" >&2; exit 1; }
         sleep 1
     done
-    trap 'rm -rf "$sdk_lock"' EXIT
-    echo $$ > "$sdk_lock/pid"
-    if [ ! -d "${HOME}/.aspera/sdk" ]; then
-        ascli conf ascp install 1>&2
-    fi
-    rm -rf "$sdk_lock"
-    trap - EXIT
 fi'''
         old_block = '''if [ ! -d "${HOME}/.aspera/sdk" ]; then
     ascli conf ascp install 1>&2
