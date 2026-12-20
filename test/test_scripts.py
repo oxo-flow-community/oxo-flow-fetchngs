@@ -695,7 +695,10 @@ class InlineShellContractTest(unittest.TestCase):
         with open(os.path.join(ROOT, "main.oxoflow"), encoding="utf-8") as fin:
             workflow = fin.read()
         self.assertIn('set -eu\n# Per-sample temp file', workflow)
-        self.assertIn('set -eu\npridepy stream-files-metadata', workflow)
+        self.assertIn('set -euo pipefail', workflow)
+        self.assertIn('timeout --signal=TERM --kill-after=30s {config.pride_timeout_seconds}s', workflow)
+        self.assertIn('pridepy stream-files-metadata', workflow)
+        self.assertIn('pridepy download-file-by-name', workflow)
 
     def test_fasterq_branches_absolutize_the_prefetch_path(self):
         # Both the inline default branch and the shared script `cd` into a
@@ -1076,6 +1079,78 @@ class PrideSelectionTest(unittest.TestCase):
             self.assertEqual(result.stdout, "")
             self.assertIn("No files in categories PEAK", result.stderr)
             self.assertIn("Available categories: RAW", result.stderr)
+
+
+class PrideVerifyTest(unittest.TestCase):
+    SCRIPT = os.path.join(SCRIPTS, "pride_verify_files.py")
+
+    def run_script(self, *args):
+        return subprocess.run(
+            [sys.executable, self.SCRIPT, *args],
+            capture_output=True,
+            text=True,
+        )
+
+    def test_metadata_and_download_checks(self):
+        import hashlib
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = os.path.join(tmp, "files.json")
+            records = [
+                {
+                    "fileName": "a.raw",
+                    "fileCategory": {"value": "RAW"},
+                    "fileSizeBytes": 4,
+                    "checksum": hashlib.md5(b"DATA").hexdigest(),
+                }
+            ]
+            with open(meta, "w", encoding="utf-8") as fout:
+                json.dump(records, fout)
+            self.assertEqual(self.run_script("--metadata", meta).returncode, 0)
+
+            list_path = os.path.join(tmp, "list.txt")
+            with open(list_path, "w", encoding="utf-8") as fout:
+                fout.write("a.raw\n")
+            stage = os.path.join(tmp, "stage")
+            os.makedirs(stage)
+            with open(os.path.join(stage, "a.raw"), "wb") as fout:
+                fout.write(b"DATA")
+            result = self.run_script(meta, list_path, stage)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            with open(os.path.join(stage, "a.raw"), "wb") as fout:
+                fout.write(b"TAMPER")  # also wrong size
+            result = self.run_script(meta, list_path, stage)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("size mismatch", result.stderr)
+
+            with open(meta, "w", encoding="utf-8") as fout:
+                json.dump([{"fileName": "a.raw", "checksum": "0" * 32}], fout)
+            with open(os.path.join(stage, "a.raw"), "wb") as fout:
+                fout.write(b"DATA")
+            result = self.run_script(meta, list_path, stage)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("checksum mismatch", result.stderr)
+
+            with open(meta, "w", encoding="utf-8") as fout:
+                fout.write("not json")
+            result = self.run_script("--metadata", meta)
+            self.assertNotEqual(result.returncode, 0)
+            with open(meta, "w", encoding="utf-8") as fout:
+                json.dump([{"fileName": "../escape"}], fout)
+            result = self.run_script("--metadata", meta)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("unsafe fileName", result.stderr)
+
+            # sha1-prefixed legacy PRIDE checksum is also recognised.
+            records = [{
+                "fileName": "a.raw",
+                "checksum": "sha1:" + hashlib.sha1(b"DATA").hexdigest(),
+            }]
+            with open(meta, "w", encoding="utf-8") as fout:
+                json.dump(records, fout)
+            self.assertEqual(self.run_script(meta, list_path, stage).returncode, 0)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,9 @@
 """Executed offline branch tests for sra-tools conversion, fastq-dl and Aspera."""
 import gzip
 import os
+import subprocess
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -37,15 +39,18 @@ if os.environ.get('FASTQDL_MERGERS') == '1':
 '''
 
 ASCLI_STUB = r"""
-import json, os, stat, sys
+import json, os, stat, sys, time
 argv = sys.argv[1:]
 with open(os.environ['STUB_LOG'], 'a', encoding='utf-8') as fh:
     fh.write(json.dumps({
         'tool': 'ascli', 'argv': argv,
         'env': {'GEM_HOME': os.environ.get('GEM_HOME'),
-                'CONDA_PREFIX': os.environ.get('CONDA_PREFIX')},
+                'CONDA_PREFIX': os.environ.get('CONDA_PREFIX'),
+                'HOME': os.environ.get('HOME')},
     }) + '\n')
 if argv[:2] == ['conf', 'ascp'] and 'install' in argv:
+    if os.environ.get('ASCLI_SLEEP'):
+        time.sleep(float(os.environ['ASCLI_SLEEP']))
     sdk = os.path.join(os.environ['HOME'], '.aspera', 'sdk')
     os.makedirs(sdk, exist_ok=True)
     if os.environ.get('ASCLI_NO_ASCP') != '1':
@@ -397,6 +402,83 @@ class AsperaBranchTest(unittest.TestCase):
         self.assertEqual(mutated_home, "/usr/local/share/rubygems")
         with self.assertRaises(AssertionError):
             self.assertEqual(mutated_home, prefix + "/share/rubygems")
+
+    def test_aspera_sdk_bootstrap_concurrent_lock_and_mutation(self):
+        cmd = T.debug_commands(T.EDITS_ASPERA)["sra_fastq_aspera_sra_SRR9984183"]
+        new_block = '''if [ ! -d "${HOME}/.aspera/sdk" ]; then
+    mkdir -p "${HOME}/.aspera"
+    sdk_lock="${HOME}/.aspera/.ascp-install.lock"
+    waits=0
+    while [ ! -d "${HOME}/.aspera/sdk" ]; do
+        if mkdir "$sdk_lock" 2>/dev/null; then
+            trap 'rm -rf "$sdk_lock"' EXIT
+            if [ ! -d "${HOME}/.aspera/sdk" ]; then
+                ascli conf ascp install 1>&2
+            fi
+            rm -rf "$sdk_lock"
+            trap - EXIT
+            break
+        fi
+        waits=$((waits + 1))
+        [ "$waits" -lt 600 ] || { echo "ERROR: timed out waiting for concurrent ascp SDK install" >&2; exit 1; }
+        sleep 1
+    done
+fi'''
+        old_block = '''if [ ! -d "${HOME}/.aspera/sdk" ]; then
+    ascli conf ascp install 1>&2
+fi'''
+        mutated = T.debug_commands_mutated([
+            ('download_method = { default = "ftp"',
+             'download_method = { default = "aspera"'),
+            (new_block, old_block),
+        ])["sra_fastq_aspera_sra_SRR9984183"]
+
+        for label, command, expected in (
+            ("production", cmd, 1), ("old_lockless_mutation", mutated, 2),
+        ):
+            with self.subTest(label=label), T.test_workdir() as tmp:
+                self.install_stub(tmp)
+                T.write_runinfo_owned(tmp, "SRR9984183", [], T.DOWNLOAD_HEADER)
+                env = T.rule_env(tmp, {"ASCLI_SLEEP": "2"})
+                first = subprocess.Popen(
+                    ["bash", "-c", command], cwd=tmp, env=env,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                # Wait until the first instance has entered ascli (it holds
+                # the lock and is still sleeping); then launch the contender.
+                deadline = time.time() + 15
+                while time.time() < deadline:
+                    if any(call["tool"] == "ascli" for call in T.read_calls(tmp, "ascli")):
+                        break
+                    time.sleep(0.05)
+                else:
+                    first.kill()
+                    self.fail("first Aspera instance never started SDK bootstrap")
+                self.assertFalse(
+                    (tmp / "home" / ".aspera" / "sdk").exists(),
+                    "ascli stub should still be sleeping before creating the SDK",
+                )
+                second = subprocess.Popen(
+                    ["bash", "-c", command], cwd=tmp, env=env,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                for proc in (first, second):
+                    out, err = proc.communicate(timeout=30)
+                    self.assertEqual(proc.returncode, 0, err)
+                calls = T.read_calls(tmp, "ascli")
+                self.assertEqual(
+                    {call["env"]["HOME"] for call in calls},
+                    {str(tmp / "home")},
+                    calls,
+                )
+                if label == "production":
+                    self.assertEqual(len(calls), 1, calls)
+                    self.assertTrue((tmp / "home" / ".aspera" / "sdk" / "ascp").is_file())
+                    self.assertTrue(
+                        (tmp / "home" / ".aspera" / "sdk" / "aspera_bypass_rsa.pem").is_file()
+                    )
+                else:
+                    self.assertGreaterEqual(len(calls), expected, calls)
 
 
 if __name__ == "__main__":

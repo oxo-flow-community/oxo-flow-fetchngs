@@ -34,7 +34,8 @@ while i < len(argv):
     url = a; i += 1
 if out and url:
     base = url.rstrip('/').split('/')[-1]
-    with open(out, 'wb') as fh:
+    mode = 'ab' if ('-c' in argv and os.path.exists(out)) else 'wb'
+    with open(out, mode) as fh:
         fh.write(('PAYLOAD:' + base + '\n').encode())
 '''
 
@@ -123,6 +124,49 @@ class FtpBranchTest(unittest.TestCase):
         header = ["id", "run_accession", "fastq_1", "fastq_2", "md5_1", "md5_2", "single_end"]
         T.write_runinfo_owned(tmp, sample, rows, header)
 
+    def test_corrupt_repair_mutation_old_direct_wget_fails(self):
+        # Mutation self-test: restoring the old direct `-c -O "$out"` fetch
+        # on an existing corrupt file appends to it under an append-aware
+        # wget, so the md5 check fails forever. The new staged path repairs it.
+        start = T.MAIN_TEXT.index('        rm -f "$out"\n        stage_dir=')
+        end_marker = '        cleanup_fetch\n'
+        end = T.MAIN_TEXT.index(end_marker, start) + len(end_marker)
+        new_block = T.MAIN_TEXT[start:end]
+        old_block = (
+            '        wget -t 5 -nv -w 5 --random-wait -c -T 60 -O "$out" "$url" || exit 1\n'
+            '        printf \'%s  %s\\\\n\' "$expected" "$base" > "$md5_dir/${base}.md5"\n'
+            '        (cd "$fastq_dir" && md5sum -c "md5/${base}.md5") || exit 1\n'
+        )
+        mutated = T.debug_commands_mutated([(new_block, old_block)])[
+            "sra_fastq_ftp_sra_SRR9984183"
+        ]
+        url = "ftp://example/SRR1.fastq.gz"
+        rows = [T.download_row(
+            id="SRX1_SRR1", run_accession="SRR1", fastq_1=url,
+            md5_1=T.md5_hex(T.payload_for(url)), single_end="true",
+        )]
+        with T.test_workdir() as tmp:
+            T.write_stub(tmp / "bin", "wget", WGET_STUB)
+            self.write_fixture(tmp, rows)
+            fastq = tmp / "results" / "ngs" / "fastq"
+            (fastq / "SRX1_SRR1.fastq.gz").write_bytes(b"CORRUPT")
+            result = T.run_rule(tmp, mutated)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("FAILED", result.stdout + result.stderr)
+            self.assertNotEqual(
+                (fastq / "SRX1_SRR1.fastq.gz").read_bytes(),
+                T.payload_for(url),
+            )
+
+            result = T.run_rule(
+                tmp, T.debug_commands()["sra_fastq_ftp_sra_SRR9984183"]
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                (fastq / "SRX1_SRR1.fastq.gz").read_bytes(),
+                T.payload_for(url),
+            )
+
     def test_ftp_download_verify_rerun_and_failure(self):
         cmds = T.debug_commands()
         cmd = cmds["sra_fastq_ftp_sra_SRR9984183"]
@@ -177,6 +221,7 @@ class FtpBranchTest(unittest.TestCase):
             calls = T.read_calls(tmp, "wget")
             self.assertEqual(len(calls), 1)
             self.assertEqual((fastq / "SRX1_SRR1_1.fastq.gz").read_bytes(), expected["SRX1_SRR1_1.fastq.gz"])
+            self.assertEqual(list(fastq.glob(".fetch_*")), [])
 
         # Failure branch: md5 mismatch fails the rule (no fake green).
         bad = [
@@ -246,6 +291,16 @@ class FtpBranchTest(unittest.TestCase):
             )
             self.assertEqual(len(T.read_calls(tmp, "wget")), 2)
             self.assertEqual((fastq / "CUSTOM2_1.fastq.gz").read_bytes(), T.payload_for(url1))
+
+            # Corrupt fallback file repair must also stage in a fresh temp
+            # path (append-aware wget stub exposes the old -c -O hazard).
+            (fastq / "CUSTOM2_1.fastq.gz").write_bytes(b"CORRUPT")
+            T.clear_calls(tmp)
+            result = T.run_rule(tmp, cmd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(T.read_calls(tmp, "wget")), 1)
+            self.assertEqual((fastq / "CUSTOM2_1.fastq.gz").read_bytes(), T.payload_for(url1))
+            self.assertEqual(list(fastq.glob(".fetch_*")), [])
 
 
 class PrefetchBranchTest(unittest.TestCase):

@@ -132,6 +132,12 @@ sample_mapping_fields = "experiment_accession,run_accession,sample_accession,exp
 # remains covered by test/run.sh for direct invocation.
 email = ""
 email_on_fail = ""
+# Explicit per-call timeout (seconds) for PRIDE network commands. pridepy
+# 0.0.16's httpx/requests clients have no built-in timeout, so every
+# `pridepy` invocation is wrapped in GNU coreutils `timeout` (the pridepy
+# env pins coreutils 9.12); upstream has no equivalent parameter. A timeout
+# fails the rule and leaves no stale output behind.
+pride_timeout_seconds = 3600
 # PRIDE file categories to download (upstream --proteomics_file_categories).
 # The engine validates the comma-separated list at the config boundary (also
 # in dry-run): categories must be unique and in canonical order
@@ -510,8 +516,10 @@ tail -n +2 "$tsv" | while read -r line; do
     fi
     prefix=$(sample_name_prefix "$run" "$run_id" "$name_map")
     # Download only when the file is absent or fails its md5 (idempotent
-    # re-runs; live: wget -c appended corrupt proxy data to a complete
-    # staged file and the subsequent md5 check failed).
+    # re-runs). A corrupt pre-existing file must be removed and the download
+    # staged under a fresh temp name: passing `-c -O "$out"` to an existing
+    # corrupt file sends a Range and appends to it, so the md5 check can never
+    # recover. Stage, verify, then atomically rename into place.
     fetch_verified() {
         url="$1"
         out="$2"
@@ -520,9 +528,17 @@ tail -n +2 "$tsv" | while read -r line; do
         if [ -f "$out" ] && printf '%s  %s\n' "$expected" "$base" | (cd "$fastq_dir" && md5sum -c - > /dev/null 2>&1); then
             return 0
         fi
-        wget -t 5 -nv -w 5 --random-wait -c -T 60 -O "$out" "$url" || exit 1
-        printf '%s  %s\n' "$expected" "$base" > "$md5_dir/${base}.md5"
-        (cd "$fastq_dir" && md5sum -c "md5/${base}.md5") || exit 1
+        rm -f "$out"
+        stage_dir=$(mktemp -d "$fastq_dir/.fetch_${base}.XXXXXX")
+        stage_file="$stage_dir/$base"
+        cleanup_fetch() { rm -rf "$stage_dir"; }
+        wget -t 5 -nv -w 5 --random-wait -c -T 60 -O "$stage_file" "$url" || { cleanup_fetch; exit 1; }
+        [ -s "$stage_file" ] || { echo "ERROR: wget produced no/empty output for $base" >&2; cleanup_fetch; exit 1; }
+        printf '%s  %s\n' "$expected" "$base" > "$stage_dir/${base}.md5"
+        (cd "$stage_dir" && md5sum -c "${base}.md5") || { cleanup_fetch; exit 1; }
+        mv "$stage_file" "$out" || { cleanup_fetch; exit 1; }
+        cp "$stage_dir/${base}.md5" "$md5_dir/${base}.md5" || { cleanup_fetch; exit 1; }
+        cleanup_fetch
     }
     se=$(field_of "$line" "$c_se")
     if [ "$se" = "true" ]; then
@@ -998,8 +1014,28 @@ fi
 if [ ! -w "${HOME:-/}" ]; then
     export HOME=$(mktemp -d)
 fi
+# Bootstrap the shared ascp SDK once even when multiple sample/id instances
+# run concurrently: mkdir is an atomic lock, and the SDK is re-checked inside
+# the lock so waiters skip a duplicate install. A bounded wait avoids an
+# indefinite hang on a stale lock left by a killed process.
 if [ ! -d "${HOME}/.aspera/sdk" ]; then
-    ascli conf ascp install 1>&2
+    mkdir -p "${HOME}/.aspera"
+    sdk_lock="${HOME}/.aspera/.ascp-install.lock"
+    waits=0
+    while [ ! -d "${HOME}/.aspera/sdk" ]; do
+        if mkdir "$sdk_lock" 2>/dev/null; then
+            trap 'rm -rf "$sdk_lock"' EXIT
+            if [ ! -d "${HOME}/.aspera/sdk" ]; then
+                ascli conf ascp install 1>&2
+            fi
+            rm -rf "$sdk_lock"
+            trap - EXIT
+            break
+        fi
+        waits=$((waits + 1))
+        [ "$waits" -lt 600 ] || { echo "ERROR: timed out waiting for concurrent ascp SDK install" >&2; exit 1; }
+        sleep 1
+    done
 fi
 ASCP=$(find "${HOME}/.aspera/sdk" -name ascp -type f -print -quit)
 [ -n "$ASCP" ] || { echo "ascp not found under ${HOME}/.aspera/sdk" >&2; exit 1; }
@@ -1143,7 +1179,7 @@ depends_on = [
     "sra_fastq_sratools_dbgap",
 ]
 when = 'wildcard.group == "sra"'
-shell = "python scripts/sra_to_samplesheet.py \"{input}\" \"{output[0]}\" \"{output[1]}\" \"{config.out_dir}\" \"{config.nf_core_pipeline}\" \"{config.nf_core_rnaseq_strandedness}\" \"{config.sample_mapping_fields}\" \"{config.download_method}\" \"{config.out_dir}/ngs/metadata/sample_names.tsv\" \"{config.skip_download}\""
+shell = "python scripts/sra_to_samplesheet.py \"{input}\" \"{output[0]}\" \"{output[1]}\" \"{config.out_dir}\" \"{config.nf_core_pipeline}\" \"{config.nf_core_rnaseq_strandedness}\" \"{config.sample_mapping_fields}\" \"{config.download_method}\" \"{config.out_dir}/ngs/metadata/sample_names.tsv\" \"{config.skip_download}\" \"{config.sra_tools_fallback}\""
 
 [rules.resources]
 threads = 1
@@ -1289,13 +1325,31 @@ when = 'wildcard.group == "pride"'
 # metadata rule must not be pruned when the (target) download rule is skipped.
 target = true
 shell = """
-set -eu
-pridepy stream-files-metadata \\
+set -euo pipefail
+wd=$(pwd)
+out="{output[0]}"
+case "$out" in
+    /*) ;;
+    *) out="$wd/$out" ;;
+esac
+mkdir -p "$(dirname "$out")"
+# Never let a stale metadata file satisfy the non-empty check after a failed
+# or changed-project request: remove the old published file and stage the
+# new response in a private temp directory, then publish atomically.
+rm -f "$out"
+tmpdir=$(mktemp -d "$(dirname "$out")/.pride_metadata_{sample}.XXXXXX")
+cleanup_metadata() { if [ -n "$tmpdir" ]; then rm -rf "$tmpdir"; fi; }
+trap cleanup_metadata EXIT
+tmp="$tmpdir/{sample}.files.json"
+timeout --signal=TERM --kill-after=30s {config.pride_timeout_seconds}s \\
+    pridepy stream-files-metadata \\
     -a "{sample}" \\
-    -o "{output[0]}"
-
-# pridepy exits 0 even when the request fails, so fail explicitly on an empty file
-[ -s "{output[0]}" ] || { echo "ERROR: No file metadata returned for {sample}" >&2; exit 1; }
+    -o "$tmp"
+[ -s "$tmp" ] || { echo "ERROR: No file metadata returned for {sample}" >&2; exit 1; }
+python scripts/pride_verify_files.py --metadata "$tmp"
+mv "$tmp" "$out"
+rm -rf "$tmpdir"
+tmpdir=""
 """
 # Upstream withName: 'PRIDEPY_.*' { maxRetries = 2 }
 retries = 2
@@ -1318,28 +1372,51 @@ depends_on = ["pride_files_metadata"]
 when = 'wildcard.group == "pride" && !config.skip_download'
 target = true
 shell = """
-set -eu
+set -euo pipefail
+wd=$(pwd)
 json="{input}"
-files_dir="{config.out_dir}/proteomics/files/{sample}"
-list=".pride_{sample}.files.txt"
+case "$json" in
+    /*) ;;
+    *) json="$wd/$json" ;;
+esac
+outdir="{config.out_dir}"
+case "$outdir" in
+    /*) ;;
+    *) outdir="$wd/$outdir" ;;
+esac
+files_dir="$outdir/proteomics/files/{sample}"
+parent=$(dirname "$files_dir")
+mkdir -p "$parent"
+list=$(mktemp "$parent/.pride_{sample}.files.XXXXXX")
+stage=""
+cleanup_download() { rm -f "$list"; if [ -n "$stage" ]; then rm -rf "$stage"; fi; }
+trap cleanup_download EXIT
 
+# Clear stale project files before selecting/downloading: a failed run or a
+# changed project file list must never leave previous files looking valid.
+rm -rf "$files_dir"
 python scripts/pride_files_to_download.py "$json" "{config.proteomics_file_categories}" > "$list"
 
 if [ -s "$list" ]; then
-    mkdir -p "$files_dir"
+    stage=$(mktemp -d "$parent/.pride_{sample}.stage.XXXXXX")
     while IFS= read -r file; do
         [ -n "$file" ] || continue
         # Upstream PRIDEPY_DOWNLOADFILE: ext.args = '-p ftp'
-        pridepy download-file-by-name \\
+        timeout --signal=TERM --kill-after=30s {config.pride_timeout_seconds}s \\
+            pridepy download-file-by-name \\
             -a "{sample}" \\
             -f "$file" \\
-            -o "$files_dir" \\
+            -o "$stage" \\
             -p ftp
         # pridepy exits 0 even when the download fails, so fail explicitly
-        [ -s "$files_dir/$file" ] || { echo "ERROR: Downloaded file $file is empty" >&2; exit 1; }
+        [ -s "$stage/$file" ] || { echo "ERROR: Downloaded file $file is empty" >&2; exit 1; }
     done < "$list"
+    python scripts/pride_verify_files.py "$json" "$list" "$stage"
+    mv "$stage" "$files_dir"
+    stage=""
+else
+    mkdir -p "$files_dir"
 fi
-rm -f "$list"
 """
 retries = 2
 retry_delay = "10s"
