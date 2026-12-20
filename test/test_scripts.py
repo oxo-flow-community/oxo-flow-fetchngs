@@ -1152,6 +1152,95 @@ class PrideVerifyTest(unittest.TestCase):
                 json.dump(records, fout)
             self.assertEqual(self.run_script(meta, list_path, stage).returncode, 0)
 
+    def test_gzip_file_size_uses_uncompressed_metadata_size(self):
+        import gzip
+        import json
+
+        payload = b"MTD\tmzTab-version\t1.0.0\n" + b"row\t" * 5000
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = os.path.join(tmp, "files.json")
+            list_path = os.path.join(tmp, "list.txt")
+            stage = os.path.join(tmp, "stage")
+            os.makedirs(stage)
+            with open(list_path, "w", encoding="utf-8") as fout:
+                fout.write("a.mztab.gz\n")
+            gz_path = os.path.join(stage, "a.mztab.gz")
+            with gzip.open(gz_path, "wb") as fout:
+                fout.write(payload)
+            compressed_size = os.path.getsize(gz_path)
+            self.assertNotEqual(compressed_size, len(payload))
+
+            records = [{"fileName": "a.mztab.gz",
+                        "fileSizeBytes": len(payload)}]
+            with open(meta, "w", encoding="utf-8") as fout:
+                json.dump(records, fout)
+            result = self.run_script(meta, list_path, stage)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            # A wrong uncompressed size must still fail closed, naming both
+            # compressed and decompressed byte counts.
+            records[0]["fileSizeBytes"] = len(payload) + 1
+            with open(meta, "w", encoding="utf-8") as fout:
+                json.dump(records, fout)
+            result = self.run_script(meta, list_path, stage)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("size mismatch", result.stderr)
+            self.assertIn("decompressed", result.stderr)
+
+            # Accepted gzip size must not skip optional checksum checks.
+            records[0]["fileSizeBytes"] = len(payload)
+            records[0]["checksum"] = "0" * 32
+            with open(meta, "w", encoding="utf-8") as fout:
+                json.dump(records, fout)
+            result = self.run_script(meta, list_path, stage)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("checksum mismatch", result.stderr)
+
+            # Corrupt gzip content with a mismatched size fails closed.
+            records[0].pop("checksum")
+            with open(meta, "w", encoding="utf-8") as fout:
+                json.dump(records, fout)
+            with open(gz_path, "wb") as fout:
+                fout.write(b"\x1f\x8bnot-a-valid-gzip-stream")
+            result = self.run_script(meta, list_path, stage)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("cannot decompress gzip", result.stderr)
+
+            # Valid gzip whose compressed size matches metadata is accepted
+            # (and still integrity-checked by streaming the payload).
+            valid_gz = gzip.compress(payload)
+            with open(gz_path, "wb") as fout:
+                fout.write(valid_gz)
+            records[0]["fileSizeBytes"] = len(valid_gz)
+            with open(meta, "w", encoding="utf-8") as fout:
+                json.dump(records, fout)
+            result = self.run_script(meta, list_path, stage)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            # A bit-flipped deflate payload after a valid gzip header raises
+            # zlib.error; it must map to the explicit fail-closed diagnostic.
+            corrupt_payload = bytearray(valid_gz)
+            corrupt_payload[12] ^= 0xFF
+            with open(gz_path, "wb") as fout:
+                fout.write(corrupt_payload)
+            records[0]["fileSizeBytes"] = len(corrupt_payload)
+            with open(meta, "w", encoding="utf-8") as fout:
+                json.dump(records, fout)
+            result = self.run_script(meta, list_path, stage)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("cannot decompress gzip", result.stderr)
+
+            # Decompression stops early when the stream already exceeds the
+            # metadata byte count instead of reading an unbounded stream.
+            with open(gz_path, "wb") as fout:
+                fout.write(valid_gz)
+            records[0]["fileSizeBytes"] = len(payload) - 1
+            with open(meta, "w", encoding="utf-8") as fout:
+                json.dump(records, fout)
+            result = self.run_script(meta, list_path, stage)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("exceeds metadata", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
