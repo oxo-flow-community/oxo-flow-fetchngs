@@ -4,6 +4,7 @@ import gzip
 import os
 import subprocess
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -438,18 +439,38 @@ fi'''
             with self.subTest(label=label), T.test_workdir() as tmp:
                 self.install_stub(tmp)
                 T.write_runinfo_owned(tmp, "SRR9984183", [], T.DOWNLOAD_HEADER)
-                env = T.rule_env(tmp, {"ASCLI_SLEEP": "1"})
-                procs = [
-                    subprocess.Popen(
-                        ["bash", "-c", command], cwd=tmp, env=env,
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                    )
-                    for _ in range(2)
-                ]
-                for proc in procs:
+                env = T.rule_env(tmp, {"ASCLI_SLEEP": "2"})
+                first = subprocess.Popen(
+                    ["bash", "-c", command], cwd=tmp, env=env,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                # Wait until the first instance has entered ascli (it holds
+                # the lock and is still sleeping); then launch the contender.
+                deadline = time.time() + 15
+                while time.time() < deadline:
+                    if any(call["tool"] == "ascli" for call in T.read_calls(tmp, "ascli")):
+                        break
+                    time.sleep(0.05)
+                else:
+                    first.kill()
+                    self.fail("first Aspera instance never started SDK bootstrap")
+                self.assertFalse(
+                    (tmp / "home" / ".aspera" / "sdk").exists(),
+                    "ascli stub should still be sleeping before creating the SDK",
+                )
+                second = subprocess.Popen(
+                    ["bash", "-c", command], cwd=tmp, env=env,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                for proc in (first, second):
                     out, err = proc.communicate(timeout=30)
                     self.assertEqual(proc.returncode, 0, err)
                 calls = T.read_calls(tmp, "ascli")
+                self.assertEqual(
+                    {call["env"]["HOME"] for call in calls},
+                    {str(tmp / "home")},
+                    calls,
+                )
                 if label == "production":
                     self.assertEqual(len(calls), 1, calls)
                     self.assertTrue((tmp / "home" / ".aspera" / "sdk" / "ascp").is_file())
