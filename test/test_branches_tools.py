@@ -44,7 +44,8 @@ with open(os.environ['STUB_LOG'], 'a', encoding='utf-8') as fh:
     fh.write(json.dumps({
         'tool': 'ascli', 'argv': argv,
         'env': {'GEM_HOME': os.environ.get('GEM_HOME'),
-                'CONDA_PREFIX': os.environ.get('CONDA_PREFIX')},
+                'CONDA_PREFIX': os.environ.get('CONDA_PREFIX'),
+                'HOME': os.environ.get('HOME')},
     }) + '\n')
 if argv[:2] == ['conf', 'ascp'] and 'install' in argv:
     if os.environ.get('ASCLI_SLEEP'):
