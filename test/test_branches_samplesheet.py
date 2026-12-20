@@ -149,6 +149,121 @@ class SamplesheetPipelineTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(rows, [])
 
+    def test_fallback_opt_out_samplesheet_uses_ena_links_not_missing_paths(self):
+        # download_method=ftp + fallback=false: a link-less row is skipped by
+        # sra_fastq_ftp and must not point at a local ngs/fastq path that is
+        # never produced; rows with a link keep their local path.
+        rows_in = [
+            runinfo_row(
+                id="SRX1_SRR1", run_accession="SRR1",
+                fastq_1="", fastq_2="", md5_1="", md5_2="",
+                single_end="true",
+            ),
+            runinfo_row(
+                id="SRX2_SRR2", run_accession="SRR2",
+                fastq_1="ftp://example/SRR2.fastq.gz", fastq_2="",
+                md5_1="a" * 32, md5_2="", single_end="true",
+            ),
+        ]
+        result, rows, _ = run_samplesheet(
+            self, T.EDITS_NOFALLBACK, rows=rows_in, sample="SRR9984183"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        header = rows[0]
+        by_run = {row[header.index("run_accession")]: dict(zip(header, row)) for row in rows[1:]}
+        self.assertEqual(by_run["SRR1"]["fastq_1"], "")
+        self.assertEqual(by_run["SRR1"]["fastq_2"], "")
+        self.assertEqual(
+            by_run["SRR2"]["fastq_1"],
+            "results/ngs/fastq/SRX2_SRR2.fastq.gz",
+        )
+        self.assertIn("sra_tools_fallback=false", result.stderr)
+
+        # download_method=aspera + fallback=false: only rows with a fasp link
+        # are downloaded by sra_fastq_aspera. Rows with only an FTP link keep
+        # that ENA link instead of a dangling local path; link-less rows have
+        # blank FastQ columns.
+        asp_rows = [
+            runinfo_row(
+                id="SRX1_SRR1", run_accession="SRR1",
+                fastq_1="", fastq_2="", md5_1="", md5_2="",
+                fastq_aspera="fasp.example:/v/SRR1_1.fastq.gz;fasp.example:/v/SRR1_2.fastq.gz",
+            ),
+            runinfo_row(
+                id="SRX2_SRR2", run_accession="SRR2",
+                fastq_1="ftp://example/SRR2_1.fastq.gz",
+                fastq_2="ftp://example/SRR2_2.fastq.gz",
+                md5_1="a" * 32, md5_2="b" * 32,
+                fastq_aspera="",
+            ),
+            runinfo_row(
+                id="SRX3_SRR3", run_accession="SRR3",
+                fastq_1="", fastq_2="", md5_1="", md5_2="",
+                fastq_aspera="", single_end="true",
+            ),
+        ]
+        result, rows, _ = run_samplesheet(
+            self, T.EDITS_ASPERA + T.EDITS_NOFALLBACK, rows=asp_rows
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        header = rows[0]
+        by_run = {row[header.index("run_accession")]: dict(zip(header, row)) for row in rows[1:]}
+        self.assertEqual(
+            by_run["SRR1"]["fastq_1"],
+            "results/ngs/fastq/SRX1_SRR1_1.fastq.gz",
+        )
+        self.assertEqual(by_run["SRR2"]["fastq_1"], "ftp://example/SRR2_1.fastq.gz")
+        self.assertEqual(by_run["SRR2"]["fastq_2"], "ftp://example/SRR2_2.fastq.gz")
+        self.assertEqual(by_run["SRR3"]["fastq_1"], "")
+        self.assertEqual(by_run["SRR3"]["fastq_2"], "")
+        self.assertIn("sra_tools_fallback=false", result.stderr)
+
+        # fastq-dl's triage runs unconditionally (upstream behaviour): the
+        # opt-out must not drop link-less rows or change their sratools names.
+        dl_rows = [runinfo_row(
+            id="SRX1_SRR1", run_accession="SRR1",
+            fastq_1="", fastq_2="", md5_1="", md5_2="",
+            fastq_aspera="", single_end="true",
+        )]
+        result, rows, _ = run_samplesheet(
+            self, T.EDITS_FASTQDL_NOARGS + T.EDITS_NOFALLBACK, rows=dl_rows
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        header, row = rows[0], rows[1]
+        self.assertEqual(
+            row[header.index("fastq_1")],
+            "results/ngs/fastq/SRX1_SRR1.fastq.gz",
+        )
+        self.assertNotIn("sra_tools_fallback=false", result.stderr)
+
+    def test_fallback_opt_out_mutation_reintroduces_missing_path(self):
+        # Mutation self-test: removing the new fallback argument from the
+        # workflow makes the old 11-arg script default to fallback=true and
+        # emit a dangling local ngs/fastq path for the skipped link-less row.
+        mutated = T.debug_commands_mutated([
+            ("sra_tools_fallback = true", "sra_tools_fallback = false"),
+            (' \\"{config.sra_tools_fallback}\\"', ""),
+        ])["sra_to_samplesheet_sra_SRR9984183"]
+        row = runinfo_row(
+            id="SRX1_SRR1", run_accession="SRR1",
+            fastq_1="", fastq_2="", md5_1="", md5_2="",
+            fastq_aspera="", single_end="true",
+        )
+        with T.test_workdir() as tmp:
+            T.write_runinfo_owned(tmp, "SRR9984183", [row], RUNINFO_HEADER)
+            result = T.run_rule(tmp, mutated)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            sheet = tmp / "results" / "ngs" / "samplesheet" / "SRR9984183.samplesheet.csv"
+            with sheet.open(newline="", encoding="utf-8") as fh:
+                rows = list(csv.reader(fh))
+            header = rows[0]
+            values = dict(zip(header, rows[1]))
+            self.assertTrue(
+                values["fastq_1"].endswith("/ngs/fastq/SRX1_SRR1.fastq.gz"),
+                values["fastq_1"],
+            )
+            self.assertNotIn("sra_tools_fallback=false", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -57,8 +57,10 @@ tail -n +2 "$tsv" | while read -r line; do
     fi
     prefix=$(sample_name_prefix "$run" "$run_id" "$name_map")
     # Download only when the file is absent or fails its md5 (idempotent
-    # re-runs; live: wget -c appended corrupt proxy data to a complete
-    # staged file and the subsequent md5 check failed).
+    # re-runs). A corrupt pre-existing file must be removed and the download
+    # staged under a fresh temp name: passing `-c -O "$out"` to an existing
+    # corrupt file sends a Range and appends to it, so the md5 check can never
+    # recover. Stage, verify, then atomically rename into place.
     fetch_verified() {
         url="$1"
         out="$2"
@@ -67,9 +69,17 @@ tail -n +2 "$tsv" | while read -r line; do
         if [ -f "$out" ] && printf '%s  %s\n' "$expected" "$base" | (cd "$fastq_dir" && md5sum -c - > /dev/null 2>&1); then
             return 0
         fi
-        wget -t 5 -nv -w 5 --random-wait -c -T 60 -O "$out" "$url" || exit 1
-        printf '%s  %s\n' "$expected" "$base" > "$md5_dir/${base}.md5"
-        (cd "$fastq_dir" && md5sum -c "md5/${base}.md5") || exit 1
+        rm -f "$out"
+        stage_dir=$(mktemp -d "$fastq_dir/.fetch_${base}.XXXXXX")
+        stage_file="$stage_dir/$base"
+        cleanup_fetch() { rm -rf "$stage_dir"; }
+        wget -t 5 -nv -w 5 --random-wait -c -T 60 -O "$stage_file" "$url" || { cleanup_fetch; exit 1; }
+        [ -s "$stage_file" ] || { echo "ERROR: wget produced no/empty output for $base" >&2; cleanup_fetch; exit 1; }
+        printf '%s  %s\n' "$expected" "$base" > "$stage_dir/${base}.md5"
+        (cd "$stage_dir" && md5sum -c "${base}.md5") || { cleanup_fetch; exit 1; }
+        mv "$stage_file" "$out" || { cleanup_fetch; exit 1; }
+        cp "$stage_dir/${base}.md5" "$md5_dir/${base}.md5" || { cleanup_fetch; exit 1; }
+        cleanup_fetch
     }
     se=$(printf '%s' "$line" | cut -f "$c_se")
     if [ "$se" = "true" ]; then

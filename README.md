@@ -80,18 +80,27 @@ cd oxo-flow-fetchngs
   the download rules treat an absent field as empty and fall back to FTP or
   sra-tools.
 - **Network** — outbound access to ENA over FTP (wget `-t 5 -nv -w 5
-  --random-wait -c -T 60`, 2 retries); no credentials required. A run whose
-  metadata has neither an FTP nor a fasp link is routed to sra-tools by
-  default, matching upstream (the `sra_tools_fallback` opt-out skips it with a
-  warning). The `sratools` branch reaches the NCBI SRA endpoints (prefetch /
+  --random-wait -c -T 60`, 2 retries); no credentials required. Corrupt
+  pre-existing downloads are removed and each download is staged under a
+  fresh temp name, md5-verified, then atomically renamed (so `-c` cannot
+  append to a corrupt file); fallback FTP downloads use the same repair.
+  A run whose metadata has neither an FTP nor a fasp link is routed to
+  sra-tools by default, matching upstream; with the `sra_tools_fallback`
+  opt-out it is skipped with a warning and its samplesheet row carries the
+  ENA links (or blank FastQ columns when no link exists), never a dangling
+  local path. The `sratools` branch reaches the NCBI SRA endpoints (prefetch /
   fasterq-dump) and the NCBI locate endpoint used for the md5 check of
   checksum-less prefetch archives; the `aspera` branch needs ENA fasp on
   port 33001 plus outbound internet at runtime (the 4.28.0 `aspera-cli`
   package bootstraps ascp and its RSA bypass key via
-  `ascli conf ascp install`); the `fastq-dl` branch queries ENA and
-  downloads from ENA's own mirrors. The PRIDE branch reaches
-  `www.ebi.ac.uk` and `ftp.pride.ebi.ac.uk`; `--sample_names` with GSM rows
-  or `geo_*` / `ncbi_*` fields also reaches NCBI E-utilities.
+  `ascli conf ascp install`; a directory lock serializes concurrent SDK
+  bootstrap). The `fastq-dl` branch queries ENA and downloads from ENA's own
+  mirrors. The PRIDE branch reaches `www.ebi.ac.uk` and
+  `ftp.pride.ebi.ac.uk`; each `pridepy` call is wrapped in GNU
+  `timeout --signal=TERM --kill-after=30s <pride_timeout_seconds>s`
+  (default 3600 s) because pridepy's internal HTTP clients have no timeout.
+  `--sample_names` with GSM rows or `geo_*` / `ncbi_*` fields also reaches
+  NCBI E-utilities.
 - **Tools** — **conda environments only**, one pinned spec per upstream
   module environment under `envs/*.yaml` (bioconda + conda-forge), declared
   per rule in `main.oxoflow` as `[rules.environment] conda =
@@ -216,8 +225,16 @@ Configuration lives in the `[config]` block of `main.oxoflow`:
 - `sra_tools_fallback` — upstream's per-run triage for runs without the
   method's download links: **on by default**, so a link-less run is downloaded
   with sra-tools under `ftp`, `aspera` and `fastq-dl` (upstream behaviour).
-  Set it to `false` to opt out; such runs are then skipped with a warning (a
-  documented deviation from upstream);
+  Set it to `false` to opt out; rows that would need a skipped fallback are
+  then omitted from local downloads with a warning and their samplesheet
+  `fastq_1`/`fastq_2` columns carry the ENA links (or stay blank when no link
+  exists) instead of nonexistent `ngs/fastq` paths (a documented deviation
+  from upstream);
+- `pride_timeout_seconds` — per-call timeout (seconds, default 3600) applied
+  to every `pridepy` metadata/download invocation via GNU coreutils `timeout`;
+  pridepy 0.0.16's internal HTTP clients have no built-in timeout. A timed-out
+  call fails the rule and leaves no stale output. Upstream has no equivalent
+  parameter (documented deviation);
 - `dbgap_key` — path to a `.ngc`/`.jwt` dbGaP authorized-access certificate
   for the sratools branch; empty = public data only;
 - `nf_core_pipeline` — tailor the samplesheet for `ampliseq`, `atacseq`,
@@ -271,21 +288,21 @@ branches.
 | SRA_IDS_TO_RUNINFO | `sra_ids_to_runinfo` | python 3.13.7 (`envs/python313.yaml`, the upstream 2.0.0 pin) | Upstream `sra_ids_to_runinfo.py` **verbatim from 2.0.0**: bounded retries (4 attempts, 5 s exponential backoff, 300 s cap, 60 s timeout), damaged/truncated/empty ENA replies re-requested and then fatal, an id whose experiment has no runs fails after 2 empty-reply attempts instead of being dropped, `run_accession` required, `--ena_metadata_fields` quoting/whitespace collapse as upstream. One instance per input id. The intermediate `<id>.runinfo.tsv` is kept in `ngs/metadata/` (upstream leaves it unpublished in the work directory; oxo-flow requires declared outputs for the DAG contract). |
 | SRA_RUNINFO_TO_FTP | `sra_runinfo_to_ftp` | python 3.9.5 (`envs/python39.yaml`) | `sra_runinfo_to_ftp.py` verbatim (2.0.0 unchanged from 1.13.0), with the port's `lineterminator="\n"` fix so `cut -f` lookups work. Output `<id>.runinfo_ftp.tsv` → `ngs/metadata/`. |
 | SRA_FETCH_FASTQ `--sample_names` + SRA_NCBI_LOOKUP (2.0.0) | `sra_sample_names` | python 3.13.7 (`envs/python313.yaml`) | Port of `sraReadSampleNames`, `sraCheckSampleNames`, `resolveSampleNames` and the `sampleName*` helpers of `subworkflows/local/sra_fetch_fastq/main.nf` / `utils_nfcore_fetchngs_pipeline/main.nf`, plus the upstream `bin/sra_ncbi_lookup.py` verbatim for the GEO/organism lookup. Resolves run > experiment > sample > study precedence, fallback chains, collisions, shared-sample checks, 200-character limits and the report; writes `ngs/samplesheet/sample_names_report.tsv`, `ngs/metadata/ncbi_lookup.tsv` (only when needed) and a port-side run mapping `ngs/metadata/sample_names.tsv` read by the download/samplesheet rules. Deviation: validation runs after the metadata fetch (upstream validates at pipeline start); naming problems still fail before any FastQ download. Live check against GSM4907283 reproduced the upstream names (`SRR13055517_GSM4907283_PanCK-ROI009_Homo_sapiens_OTHER`) and sample labels. |
-| SRA_FASTQ_FTP | `sra_fastq_ftp` | wget 1.25.0, gzip 1.14, coreutils (`envs/gzip-wget.yaml`, full closure pinned) | wget flags `-t 5 -nv -w 5 --random-wait -c -T 60`, `<prefix>[_1\|_2].fastq.gz` naming (prefix = `--sample_names` name or `<experiment>_<run>`) and `echo md5 … \| md5sum -c` verification byte-identical; fastq → `ngs/fastq/`, md5 → `ngs/fastq/md5/`. Upstream 2.0.0 resource change (PR 411): 1 CPU / 1 GB. **No outputs declared** because the produced file set (single- vs paired-end, per-run names) is data-dependent — md5 verification in the command is the correctness gate. Runs without an FTP link are routed to the per-run sratools fallback by default (`sra_tools_fallback = true`, upstream `branch` triage); only an explicit `sra_tools_fallback = false` skips them with a warning. |
+| SRA_FASTQ_FTP | `sra_fastq_ftp` | wget 1.25.0, gzip 1.14, coreutils (`envs/gzip-wget.yaml`, full closure pinned) | wget flags `-t 5 -nv -w 5 --random-wait -c -T 60`, `<prefix>[_1\|_2].fastq.gz` naming (prefix = `--sample_names` name or `<experiment>_<run>`) and `echo md5 … \| md5sum -c` verification byte-identical; each download is staged in a fresh per-file temp dir, md5-verified, then atomically renamed, and a corrupt pre-existing file is removed first so `-c` cannot append to it; fastq → `ngs/fastq/`, md5 → `ngs/fastq/md5/`. Upstream 2.0.0 resource change (PR 411): 1 CPU / 1 GB. **No outputs declared** because the produced file set (single- vs paired-end, per-run names) is data-dependent — md5 verification in the command is the correctness gate. Runs without an FTP link are routed to the per-run sratools fallback by default (`sra_tools_fallback = true`, upstream `branch` triage); an explicit `sra_tools_fallback = false` skips them with a warning and the samplesheet writes ENA links/blank columns for them (no dangling local paths). |
 | FASTQDL | `sra_fastq_fastqdl` | fastq-dl 4.0.1 (`envs/fastq-dl.yaml`, the upstream 2.0.0 module pin; full closure pinned) | When-gated on `download_method = "fastq-dl"`. `fastq-dl {extra_fastqdl_args} --prefix <id> --accession <run> --cpus 2 --outdir .` — the upstream script with `ext.args = params.extra_fastqdl_args` (2.0.0 PR 415). Runs with neither FTP nor fasp link are triaged to the sratools fallback rules (upstream `branch`), enabled unconditionally for this method. The tool's `<run>[_1\|_2].fastq.gz` outputs move to `ngs/fastq/`, `<id>-run-info.tsv` (+ paired-run `<id>-run-mergers.tsv`, upstream optional) to `ngs/metadata/`. Deviations: `retries = 1` (the module carries no `error_retry` label), and the port keeps 2 threads / 12 GB (upstream `process_medium` is 6 / 36 GB). |
 | CUSTOM_SRATOOLSNCBISETTINGS + SRATOOLS_PREFETCH | `sra_prefetch` | sra-tools 3.2.1 + curl 8.14.1 (`envs/sra-tools-curl.yaml`, upstream 2.0.0 module env; full closure pinned) | When-gated branch, off by default (`download_method = "sratools"` + `dbgap_key` empty): per-run `prefetch` under the upstream `retry_with_backoff` policy (5 attempts / 1 s base / 100 s max) + `vdb-validate <run>` and, when the archive carries no checksums, an md5 comparison against the NCBI locate endpoint. One `ngs/custom/user-settings.mkfg` is copied from an existing `vdb-config -o n NCBI_SETTINGS` file when present, otherwise written with a GUID and cloud identity reporting, published as upstream. SRA records land in `ngs/sra/<id>/` (intermediates; upstream leaves them in the work directory). |
 | SRATOOLS_FASTERQDUMP | `sra_fastq_sratools` | sra-tools 3.2.1 + pigz 2.8 (`envs/sra-tools-pigz.yaml`, upstream 2.0.0 module env; full closure pinned) | When-gated on `download_method = "sratools"`; depends on `sra_prefetch`. Consumes the per-run prefetch directories. `fasterq-dump --split-files --include-technical --threads 2 --outfile <prefix>.fastq` + the paired-run guard `mv <prefix>.fastq <prefix> \|\| echo 'No third file'` (ncbi/sra-tools#865) + `pigz --no-name --processes 2`. Files land in `ngs/fastq/`; the split files are `<prefix>_1.fastq` / `<prefix>_2.fastq` (plus the `<prefix>.fastq` "third file", moved aside), so paired runs produce `<prefix>_1.fastq.gz` / `<prefix>_2.fastq.gz`. |
 | Per-run sratools fallback (upstream FETCHNGS `branch`: runs without FTP/fasp links — gated on `sra_tools_fallback` for ftp/aspera, unconditionally for fastq-dl) | `sra_prefetch_fallback` + `sra_fastq_sratools_fallback` | same sra-tools envs as above (`envs/sra-tools-curl.yaml` / `envs/sra-tools-pigz.yaml`) | On by default for `ftp`/`aspera` (`sra_tools_fallback = true`) and unconditional for `fastq-dl`; processes exactly the rows whose metadata has neither `fastq_1` nor `fastq_aspera` (re-derived from the runinfo tsv), mirroring the sratools-method rules. The FTP rule keeps the runs that do have links. A configured dbGaP certificate flows into the triage too, like upstream. |
 | dbGaP (`--dbgap_key`) | `sra_prefetch_dbgap` + `sra_fastq_sratools_dbgap` | same sra-tools envs | When-gated on `download_method = "sratools"` + `dbgap_key` set. The certificate is passed through verbatim (`.ngc` → `--ngc`, `.jwt` → `--perm`) exactly like the upstream modules; the port itself needs no credentials. |
-| ASPERA_CLI | `sra_fastq_aspera` | aspera-cli 4.28.0 (`envs/aspera-cli.yaml`, the upstream 2.0.0 pin; Ruby closure pinned) | When-gated on `download_method = "aspera"`: `"$ASCP" -QT -l 300m -P33001 -i "$BYPASS_KEY"` against the `fastq_aspera` fasp links with user `era-fasp`, md5-verified like FTP. 2.0.0 (PR 418) updates the CLI to 4.28.0; ascp is installed at runtime via `ascli conf ascp install` and the RSA bypass key is read from the SDK directory next to the installed ascp (the 1.13.0 `assets/aspera_bypass_rsa.pem` asset is gone). Upstream also sends runs without fasp links to the ftp/sra-tools branches per run; that triage is ported as the sratools and FTP fallback rules, on by default (`sra_tools_fallback = true`). |
-| Per-run FTP fallback for the aspera method | `sra_fastq_ftp_aspera_fallback` | wget 1.25.0 + gzip 1.14 + coreutils (`envs/gzip-wget.yaml`) | On by default for `download_method = "aspera"` (`sra_tools_fallback = true`): downloads exactly the rows with `fastq_1` set and `fastq_aspera` empty, with the same wget flags/md5 verification as `sra_fastq_ftp`. Together with the sratools fallback the runinfo tsv is fully partitioned — every run is downloaded exactly once. |
+| ASPERA_CLI | `sra_fastq_aspera` | aspera-cli 4.28.0 (`envs/aspera-cli.yaml`, the upstream 2.0.0 pin; Ruby closure pinned) | When-gated on `download_method = "aspera"`: `"$ASCP" -QT -l 300m -P33001 -i "$BYPASS_KEY"` against the `fastq_aspera` fasp links with user `era-fasp`, md5-verified like FTP. 2.0.0 (PR 418) updates the CLI to 4.28.0; ascp is installed at runtime via `ascli conf ascp install` under an atomic mkdir lock (with a PID file to reclaim a crashed installer), so concurrent rule instances bootstrap the shared SDK once and the RSA bypass key is read from the SDK directory next to the installed ascp (the 1.13.0 `assets/aspera_bypass_rsa.pem` asset is gone). Upstream also sends runs without fasp links to the ftp/sra-tools branches per run; that triage is ported as the sratools and FTP fallback rules, on by default (`sra_tools_fallback = true`). |
+| Per-run FTP fallback for the aspera method | `sra_fastq_ftp_aspera_fallback` | wget 1.25.0 + gzip 1.14 + coreutils (`envs/gzip-wget.yaml`) | On by default for `download_method = "aspera"` (`sra_tools_fallback = true`): downloads exactly the rows with `fastq_1` set and `fastq_aspera` empty, with the same wget flags/md5 verification and staged corrupt-file repair as `sra_fastq_ftp`. Together with the sratools fallback the runinfo tsv is fully partitioned — every run is downloaded exactly once. |
 | Resolved SRA metadata `.unique()` | `sra_run_ownership` + `sra_apply_ownership` | python 3.9.5 (`envs/python39.yaml`) | Port-added dedup rules: overlapping input ids (an experiment plus one of its runs, or overlapping study/experiment ids) resolve to the same ENA run rows. Each run is assigned to the first selected id that resolves it and every per-id runinfo table is filtered to its owned rows, so downloads and samplesheets see each run exactly once (upstream `ch_sra_metadata.unique()`). Shadowed ids produce empty intermediates, which the aggregate rules skip. |
 | CHANNEL_SRA_CREATE_CSV + `buildPipelineMap` | `sra_to_samplesheet` | python 3.9.5 (`envs/python39.yaml`) | Ported 1:1 from 2.0.0 `buildPipelineMap`: removed keys (`id`, `md5_1/2`, `single_end`, `fastq_1/2`, `sample_name`, `sample_label`), `sample` = `--sample_names` label or the experiment accession, `fastq_1/2` = `<outdir>/ngs/fastq/<file>` named per the routed branch (ftp/aspera `<prefix>[_1\|_2]`; sratools `<prefix>[_1\|_2].fastq.gz`; fastq-dl `<run>[_1\|_2]`), ENA columns appended, quoted header/values as upstream, and the `--sample_mapping_fields` validation with upstream error text. With `--skip_download` no FastQ exists, so the ENA links are written instead (upstream keeps the metadata channel unchanged). Upstream 2.0.0 `nf_core_pipeline` extras: **mag 5.x** (`sample,run,group,short_reads_1,short_reads_2,short_reads_platform,long_reads,long_reads_platform`; ONT/PacBio rows go to `long_reads`, `group` = study accession or `0`), **detaxizer** (one row per run, `sample` = `<sample>_<run>`, `short_reads_fastq_1/2`, `long_reads_fastq_1`), **viralmetagenome** (`sample` = run accession, `group` = sanitized experiment/label, `fastq_1/2`), plus ampliseq/atacseq/rnaseq/sarek/taxprofiler and the no-extra-column metatdenovo/viralrecon values. |
 | `collectFile('samplesheet.csv')` | `combine_samplesheets` | coreutils 9.12 (`envs/coreutils.yaml`) | Gathers the per-id sheets named in `.fetchngs/sra_ids.txt` (the `check_ids` manifest restricted to the selected samples), waits for every `sra_to_samplesheet` instance, then applies `keepHeader: true, sort: true` semantics — header once, value rows sorted (`LC_ALL=C sort`, identical for the ASCII rows). `ngs/samplesheet/samplesheet.csv`. Skipped by a `wc_lines` gate when there are no selected SRA ids (a PRIDE-only run has no sequencing samplesheet). |
 | `collectFile('id_mappings.csv')` | `combine_mappings` | coreutils 9.12 (`envs/coreutils.yaml`) | Same manifest gather/sort semantics; `ngs/samplesheet/id_mappings.csv`. |
 | MULTIQC_MAPPINGS_CONFIG | `multiqc_mappings_config` | python 3.9.5 (`envs/python39.yaml`) | `multiqc_mappings_config.py` byte-identical to the upstream bin script; reads the `id_mappings.csv` produced by `combine_mappings` (same `sra_ids.txt` gate) and writes `ngs/samplesheet/multiqc_config.yml`. Gated on `sample_mapping_fields` being set (on by default) and selected SRA ids being present. |
-| PRIDEPY_STREAMFILESMETADATA (2.0.0) | `pride_files_metadata` | pridepy 0.0.16 (`envs/pridepy.yaml`, full closure pinned) | One instance per `pride`-group id: `pridepy stream-files-metadata -a <PXD> -o <PXD>.files.json`, published under `proteomics/metadata/`. Fails explicitly on an empty file because pridepy exits 0 on request failures (upstream module guard); retries twice like the upstream `withName: 'PRIDEPY_.*'` block. Runs with `--skip_download` too. |
-| PRIDEPY_DOWNLOADFILE (2.0.0) | `pride_download` | pridepy 0.0.16 (`envs/pridepy.yaml`, full closure pinned) | One instance per `pride`-group id, skipped with `--skip_download`. `scripts/pride_files_to_download.py` ports `filesToDownload`/`categoryOf`: requested categories plus the SDRF (category `EXPERIMENTAL DESIGN`), warning for categories the project lacks; then `pridepy download-file-by-name -a <PXD> -f <file> -o proteomics/files/<PXD> -p ftp`, failing on empty files. Upstream retries network failures twice and caps PRIDE connections; the port keeps `retries = 2`. |
+| PRIDEPY_STREAMFILESMETADATA (2.0.0) | `pride_files_metadata` | pridepy 0.0.16 (`envs/pridepy.yaml`, full closure pinned; coreutils timeout/mktemp) | One instance per `pride`-group id: `timeout --signal=TERM --kill-after=30s <pride_timeout_seconds>s pridepy stream-files-metadata -a <PXD> -o <tmp>/<PXD>.files.json`, staged in a fresh temp dir after removing any prior output, JSON-validated (`pride_verify_files.py --metadata`), then atomically published under `proteomics/metadata/`. Fails explicitly on empty/invalid output because pridepy exits 0 on request failures (upstream module guard); retries twice like the upstream `withName: 'PRIDEPY_.*'` block. Runs with `--skip_download` too. |
+| PRIDEPY_DOWNLOADFILE (2.0.0) | `pride_download` | pridepy 0.0.16 (`envs/pridepy.yaml`, full closure pinned) | One instance per `pride`-group id, skipped with `--skip_download`. Clears any stale `proteomics/files/<PXD>/`, selects categories via `scripts/pride_files_to_download.py` (requested categories plus SDRF; warns for missing categories), stages each file with `timeout ... pridepy download-file-by-name -a <PXD> -f <file> -o <stage> -p ftp`, verifies non-empty plus optional `fileSizeBytes` and recognised MD5/SHA checksums via `scripts/pride_verify_files.py`, then atomically replaces the project directory. A silent pridepy exit-0 failure or changed project cannot publish/retain stale files. Upstream retries network failures twice and caps PRIDE connections; the port keeps `retries = 2`. |
 | softwareVersionsToYAML + `versions.yml` | engine-native export: `oxo-flow report --versions-yml <file> main.oxoflow` | — | oxo-flow exports an nf-core-style `versions.yml` statically from the workflow declarations: one entry per rule (22 rules) with its pinned conda environment spec. Deviation: a standalone CI-diff artifact, not a per-process runtime capture; the topic/plugin machinery has no oxo-flow equivalent. The collected file has no consumer in fetchngs itself. |
 | PIPELINE_COMPLETION | `scripts/pipeline_completion.sh` (upstream `workflow.onComplete` / `onError`) | sendmail / mail (host tools) | Script ported with the upstream summary and troubleshooting text. The `[workflow] on_complete` / `on_error` hooks are not declared because engine 0.36 rejects workflow lifecycle hooks on the cluster path (Traitome/oxo-flow#1599); `email` / `email_on_fail` default empty and are unavailable in cluster runs until hooks are supported. |
 | publishDir / `--publish_dir_mode` | n/a | — | oxo-flow has no publishDir; outputs are declared directly at their `ngs/…` and `proteomics/…` paths. |
@@ -371,12 +388,21 @@ branches.
   (`sra_tools_fallback = true`): under `ftp`/`aspera`, runs whose metadata
   lacks the matching download links go to the FTP/Aspera fallback or to
   sra-tools, matching upstream's `branch`. Setting `sra_tools_fallback =
-  false` is an explicit opt-out: such runs are skipped with a warning
-  (deviation from upstream).
+  false` is an explicit opt-out: such runs are skipped with a warning and
+  the samplesheet carries ENA links/blank columns instead of dangling local
+  paths (deviation from upstream).
 - The `aspera` branch needs outbound internet on the compute nodes at
   runtime (runtime `ascli conf ascp install` of the ascp client and its RSA
-  bypass key). Isolated HPC clusters without direct egress should use `ftp`,
-  `sratools` or `fastq-dl`.
+  bypass key; concurrent SDK bootstraps are serialized by a directory lock).
+  Isolated HPC clusters without direct egress should use `ftp`, `sratools` or
+  `fastq-dl`.
+- PRIDE network calls are explicitly bounded by `pride_timeout_seconds`
+  (default 3600 s per call) because pridepy 0.0.16's HTTP clients omit
+  timeouts; all metadata/download responses are staged, validated and
+  atomically published. No host-only proxy/cache or internal mirror workaround
+  is embedded in this repository; compute nodes still need direct egress to
+  the public endpoints listed above (an air-gapped cluster needs an
+  out-of-repo network bridge).
 - `ngs/sra/` holds the sra-tools prefetch intermediates (upstream leaves
   them unpublished); the raw `<id>.runinfo.tsv` and the ownership-filtered
   `<id>.runinfo_owned.tsv` are kept in `ngs/metadata/` (upstream leaves both
@@ -439,7 +465,10 @@ deterministic fixtures and stubbed network tools for FTP/sra-tools/Aspera/
 fastq-dl, fallback and dbGaP branches, `skip_download`, `--sample_names`,
 PRIDE, all `nf_core_pipeline` targets, error/failure branches, rerun/stale
 cleanup, Aspera `GEM_HOME` preservation/prefix-fallback regression and
-mutation self-tests), workflow/metadata consistency checks, a
+concurrent SDK-bootstrap lock, PRIDE stale/metadata/checksum/timeout checks,
+fallback opt-out samplesheet links, and mutation self-tests that restore the
+old fallback/wget/checksum/timeout/lockless behavior), workflow/metadata
+consistency checks, a
 dry-run matrix (default, PRIDE-only, `skip_download`, `sample_names`, all
 nf_core pipelines, sratools, aspera, fastq-dl + extra args, sratools
 fallback on/off, dbGaP), a debug-output

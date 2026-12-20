@@ -42,7 +42,8 @@ nf-core pipeline extras follow 2.0.0 `buildPipelineMap`:
 
 Usage: sra_to_samplesheet.py <TSV_IN> <SAMPLESHEET_OUT> <MAPPINGS_OUT> \
        <OUTDIR> <NF_CORE_PIPELINE> <STRANDEDNESS> <MAPPING_FIELDS> \
-       <DOWNLOAD_METHOD> <SAMPLE_NAMES_MAP> <SKIP_DOWNLOAD>
+       <DOWNLOAD_METHOD> <SAMPLE_NAMES_MAP> <SKIP_DOWNLOAD> \
+       [SRA_TOOLS_FALLBACK]
 """
 
 import csv
@@ -103,6 +104,23 @@ def final_branch(row, download_method):
     if (not row.get("fastq_aspera") and not row.get("fastq_1")) or download_method == "sratools":
         branch = "sratools"
     return branch
+
+
+def row_skipped_by_opt_out(row, download_method, sra_tools_fallback):
+    """True when an explicit sra_tools_fallback=false leaves this row with no
+    download branch.
+
+    The download rules' gates are authoritative: with the fallback off and
+    download_method ftp/aspera, the ftp rule only accepts rows with fastq_1
+    and the aspera rule only accepts rows with fastq_aspera; fastq-dl always
+    runs the upstream fallback triage and sratools handles every row.  A
+    skipped row must not keep a local ngs/fastq path that will never exist.
+    """
+    if sra_tools_fallback or download_method not in ("ftp", "aspera"):
+        return False
+    if download_method == "ftp":
+        return not row.get("fastq_1")
+    return not row.get("fastq_aspera")
 
 
 def fastq_names(row, branch, prefix):
@@ -175,12 +193,16 @@ def pipeline_keys(pipeline, header, lookup_fields=()):
     return keys
 
 
-def build_pipeline_map(row, lookup, pipeline, strandedness, outdir, download_method, skip_download):
+def build_pipeline_map(row, lookup, pipeline, strandedness, outdir, download_method,
+                       skip_download, sra_tools_fallback=True):
     """Port of 2.0.0 buildPipelineMap for one run."""
     sample = (lookup.get("sample_label") if lookup else "") or default_sample(row)
     prefix = (lookup.get("sample_name") if lookup else "") or row["id"]
 
-    if skip_download:
+    if skip_download or row_skipped_by_opt_out(row, download_method, sra_tools_fallback):
+        # No download branch will produce local FastQ for this row (either
+        # --skip_download or an explicit sra_tools_fallback=false opt-out):
+        # keep the ENA links from the metadata instead of dangling local paths.
         fq1, fq2 = row.get("fastq_1", ""), row.get("fastq_2", "")
     else:
         branch = final_branch(row, download_method)
@@ -250,11 +272,12 @@ def read_lookup(path):
 
 
 def main():
-    if len(sys.argv) != 11:
+    if len(sys.argv) not in (11, 12):
         sys.exit(
             "usage: sra_to_samplesheet.py <TSV_IN> <SAMPLESHEET_OUT> <MAPPINGS_OUT> "
             "<OUTDIR> <NF_CORE_PIPELINE> <STRANDEDNESS> <MAPPING_FIELDS> "
-            "<DOWNLOAD_METHOD> <SAMPLE_NAMES_MAP> <SKIP_DOWNLOAD>"
+            "<DOWNLOAD_METHOD> <SAMPLE_NAMES_MAP> <SKIP_DOWNLOAD> "
+            "[SRA_TOOLS_FALLBACK]"
         )
     tsv_in, samplesheet_out, mappings_out, outdir = sys.argv[1:5]
     pipeline, strandedness, mapping_fields, download_method = (
@@ -264,6 +287,9 @@ def main():
         sys.argv[8],
     )
     sample_names_map, skip_download = sys.argv[9], sys.argv[10].strip().lower() == "true"
+    sra_tools_fallback = (
+        sys.argv[11].strip().lower() == "true" if len(sys.argv) > 11 else True
+    )
 
     if pipeline not in PIPELINES:
         sys.exit(
@@ -305,8 +331,16 @@ def main():
 
     for row in rows:
         lookup = lookup_by_run.get(row.get("run_accession", ""))
+        if not skip_download and row_skipped_by_opt_out(row, download_method, sra_tools_fallback):
+            print(
+                "WARNING: {} has no usable link for download_method={} with "
+                "sra_tools_fallback=false; writing ENA links instead of local "
+                "ngs/fastq paths".format(row.get("run_accession", row.get("id", "")), download_method),
+                file=sys.stderr,
+            )
         pipeline_map = build_pipeline_map(
-            row, lookup, pipeline, strandedness, outdir, download_method, skip_download
+            row, lookup, pipeline, strandedness, outdir, download_method,
+            skip_download, sra_tools_fallback,
         )
         samplesheet_lines.append(",".join(quote(pipeline_map.get(k, "")) for k in keys))
         mapping_lines.append(",".join(quote(pipeline_map.get(f, "")) for f in fields))

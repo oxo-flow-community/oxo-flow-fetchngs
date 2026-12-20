@@ -134,7 +134,7 @@ RULE_REQUIRED_PACKAGES = {
     "combine_samplesheets": {"coreutils"},
     "combine_mappings": {"coreutils"},
     "multiqc_mappings_config": {"python"},
-    "pride_files_metadata": {"pridepy"},
+    "pride_files_metadata": {"pridepy", "coreutils"},
     "pride_download": {"pridepy", "coreutils"},
 }
 

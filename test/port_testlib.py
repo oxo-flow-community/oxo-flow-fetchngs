@@ -46,6 +46,7 @@ EDITS_DBGAP_JWT = [
 ]
 EDITS_SKIP = [("skip_download = false", "skip_download = true")]
 EDITS_NAMES = [('sample_names = ""', 'sample_names = "test/fixtures/sample_names.csv"')]
+EDITS_NOFALLBACK = [("sra_tools_fallback = true", "sra_tools_fallback = false")]
 
 
 def require_oxo():
@@ -188,6 +189,34 @@ else:
 '''
 
 
+_TIMEOUT_STUB = r'''#!/usr/bin/env python3
+import json, os, sys
+argv = sys.argv[1:]
+log = os.environ.get("STUB_LOG")
+if log:
+    with open(log, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"tool": "timeout", "argv": argv}) + "\n")
+if os.environ.get("STUB_TIMEOUT_FAIL") == "1":
+    print("timeout: simulated timeout", file=sys.stderr)
+    sys.exit(124)
+i = 0
+while i < len(argv):
+    a = argv[i]
+    if a in ("--signal", "--kill-after", "-s", "-k"):
+        i += 2
+        continue
+    if a.startswith("-"):
+        i += 1
+        continue
+    break
+if i >= len(argv) or i + 1 >= len(argv):
+    print("timeout stub: missing duration/command", file=sys.stderr)
+    sys.exit(125)
+cmd = argv[i + 1:]
+os.execvp(cmd[0], cmd)
+'''
+
+
 def write_stub(bin_dir, name, body, interpreter="python3"):
     path = Path(bin_dir) / name
     if body.startswith("#!"):
@@ -220,12 +249,14 @@ def test_workdir():
         (tmp / "bin" / "python3").chmod(0o755)
         (tmp / "bin" / "md5sum").write_text(_MD5SUM_SHIM, encoding="utf-8")
         (tmp / "bin" / "md5sum").chmod(0o755)
+        (tmp / "bin" / "timeout").write_text(_TIMEOUT_STUB, encoding="utf-8")
+        (tmp / "bin" / "timeout").chmod(0o755)
         yield tmp
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def run_rule(tmp, command, env_extra=None, timeout=120):
+def rule_env(tmp, env_extra=None):
     env = dict(os.environ)
     env["PATH"] = str(tmp / "bin") + os.pathsep + env.get("PATH", "")
     env["HOME"] = str(tmp / "home")
@@ -237,6 +268,11 @@ def run_rule(tmp, command, env_extra=None, timeout=120):
                 env.pop(key, None)
             else:
                 env[key] = value
+    return env
+
+
+def run_rule(tmp, command, env_extra=None, timeout=120):
+    env = rule_env(tmp, env_extra)
     return subprocess.run(
         ["bash", "-c", command], cwd=tmp, env=env,
         capture_output=True, text=True, timeout=timeout,

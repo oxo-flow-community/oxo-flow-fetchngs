@@ -13,21 +13,40 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import port_testlib as T  # noqa: E402
 
 PRIDEPY_STUB = r'''
-import json, os, sys
+import hashlib, json, os, sys
 argv = sys.argv[1:]
 with open(os.environ['STUB_LOG'], 'a', encoding='utf-8') as fh:
     fh.write(json.dumps({'tool': 'pridepy', 'argv': argv}) + '\n')
+if os.environ.get('PRIDE_NO_WRITE') == '1':
+    sys.exit(0)
 if argv[0] == 'stream-files-metadata':
     a = argv[argv.index('-a') + 1]
     o = argv[argv.index('-o') + 1]
     if os.environ.get('PRIDE_EMPTY') == '1':
         open(o, 'w').close()
         sys.exit(0)
-    records = [
-        {'fileName': 'a.raw', 'fileCategory': {'value': 'RAW'}},
-        {'fileName': 'b.mgf', 'fileCategory': {'value': 'PEAK'}},
-        {'fileName': 'c.sdrf.tsv', 'fileCategory': {'value': 'EXPERIMENTAL DESIGN'}},
-    ]
+    if os.environ.get('PRIDE_INVALID') == '1':
+        open(o, 'w', encoding='utf-8').write('not json\n')
+        sys.exit(0)
+    if os.environ.get('PRIDE_ALT') == '1':
+        records = [
+            {'fileName': 'b.mgf', 'fileCategory': {'value': 'PEAK'}},
+            {'fileName': 'c.sdrf.tsv', 'fileCategory': {'value': 'EXPERIMENTAL DESIGN'}},
+        ]
+    else:
+        records = [
+            {'fileName': 'a.raw', 'fileCategory': {'value': 'RAW'}},
+            {'fileName': 'b.mgf', 'fileCategory': {'value': 'PEAK'}},
+            {'fileName': 'c.sdrf.tsv', 'fileCategory': {'value': 'EXPERIMENTAL DESIGN'}},
+        ]
+    if os.environ.get('PRIDE_WITH_CHECKSUMS') == '1':
+        for record in records:
+            data = ('PRIDE:' + record['fileName']).encode()
+            record['fileSizeBytes'] = len(data)
+            if os.environ.get('PRIDE_BAD_CHECKSUM') == '1':
+                record['checksum'] = '0' * 32
+            else:
+                record['checksum'] = hashlib.md5(data).hexdigest()
     with open(o, 'w', encoding='utf-8') as fh:
         json.dump(records, fh)
     sys.exit(0)
@@ -139,6 +158,162 @@ class PrideBranchTest(unittest.TestCase):
             result = T.run_rule(tmp, cmds["pride_download_pride_PXD000001"], {"PRIDE_EMPTY": "1"})
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("is empty", result.stderr)
+
+    def test_pride_metadata_replaces_stale_and_validates_json(self):
+        cmd = T.debug_commands()["pride_files_metadata_pride_PXD000001"]
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            meta = tmp / "results" / "proteomics" / "metadata" / "PXD000001.files.json"
+            meta.write_text("STALE", encoding="utf-8")
+            result = T.run_rule(tmp, cmd, {"PRIDE_NO_WRITE": "1"})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(meta.exists(), "failed metadata run left stale output")
+
+            meta.write_text("STALE", encoding="utf-8")
+            result = T.run_rule(tmp, cmd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                [record["fileName"] for record in json.loads(meta.read_text())],
+                ["a.raw", "b.mgf", "c.sdrf.tsv"],
+            )
+
+            result = T.run_rule(tmp, cmd, {"PRIDE_ALT": "1"})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                [record["fileName"] for record in json.loads(meta.read_text())],
+                ["b.mgf", "c.sdrf.tsv"],
+            )
+
+            result = T.run_rule(tmp, cmd, {"PRIDE_INVALID": "1"})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(meta.exists(), "invalid JSON metadata was published")
+
+        # Mutation self-test: removing the stale-clear line leaves the old
+        # metadata file on disk after a failed request (old behavior).
+        mutated = T.debug_commands_mutated([
+            ("\nrm -f \"$out\"\n", "\n"),
+        ])["pride_files_metadata_pride_PXD000001"]
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            meta = tmp / "results" / "proteomics" / "metadata" / "PXD000001.files.json"
+            meta.write_text("STALE", encoding="utf-8")
+            result = T.run_rule(tmp, mutated, {"PRIDE_NO_WRITE": "1"})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue(meta.exists(), "mutation unexpectedly cleared stale metadata")
+
+    def test_pride_download_stale_changed_project_and_checksums(self):
+        cmds = T.debug_commands()
+        meta_cmd = cmds["pride_files_metadata_pride_PXD000001"]
+        dl_cmd = cmds["pride_download_pride_PXD000001"]
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            self.assertEqual(T.run_rule(tmp, meta_cmd).returncode, 0)
+            files_dir = tmp / "results" / "proteomics" / "files" / "PXD000001"
+            files_dir.mkdir(parents=True, exist_ok=True)
+            (files_dir / "a.raw").write_text("STALE", encoding="utf-8")
+            (files_dir / "stale.raw").write_text("STALE", encoding="utf-8")
+            # A silent download failure (pridepy exits 0 without writing) must
+            # not pass on the stale a.raw and must clear previous files.
+            result = T.run_rule(tmp, dl_cmd, {"PRIDE_NO_WRITE": "1"})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(files_dir.exists(), "stale files_dir survived failed download")
+
+            result = T.run_rule(tmp, dl_cmd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(sorted(p.name for p in files_dir.iterdir()), ["a.raw", "c.sdrf.tsv"])
+            self.assertEqual((files_dir / "a.raw").read_text(), "PRIDE:a.raw")
+
+            # Changed project/file list: old selected files must not survive.
+            edits = [(
+                '[config.proteomics_file_categories]\ndefault = "RAW"',
+                '[config.proteomics_file_categories]\ndefault = "RAW,PEAK"',
+            )]
+            cmds_peak = T.debug_commands(edits)
+            self.assertEqual(
+                T.run_rule(tmp, cmds_peak["pride_files_metadata_pride_PXD000001"],
+                           {"PRIDE_ALT": "1"}).returncode, 0
+            )
+            result = T.run_rule(tmp, cmds_peak["pride_download_pride_PXD000001"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(sorted(p.name for p in files_dir.iterdir()), ["b.mgf", "c.sdrf.tsv"])
+
+            # Optional metadata size/checksum verification: valid passes;
+            # mismatch fails closed and removes the stale directory.
+            self.assertEqual(
+                T.run_rule(tmp, meta_cmd, {"PRIDE_WITH_CHECKSUMS": "1"}).returncode, 0
+            )
+            result = T.run_rule(tmp, dl_cmd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = T.run_rule(tmp, meta_cmd, {
+                "PRIDE_WITH_CHECKSUMS": "1", "PRIDE_BAD_CHECKSUM": "1",
+            })
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = T.run_rule(tmp, dl_cmd)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("checksum mismatch", result.stderr)
+            self.assertFalse(files_dir.exists())
+
+            # Mutation self-test: removing the verification step makes the
+            # same checksum-mismatched download look successful.
+            mutated = T.debug_commands_mutated([(
+                '    python scripts/pride_verify_files.py "$json" "$list" "$stage"',
+                '    true',
+            )])["pride_download_pride_PXD000001"]
+            result = T.run_rule(tmp, mutated)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((files_dir / "a.raw").is_file())
+
+        # Mutation self-test: removing the stale-directory clear lets a failed
+        # run retain the previous project files on disk.
+        mutated_stale = T.debug_commands_mutated([
+            ('rm -rf "$files_dir"\n', ": # keep stale files_dir\n"),
+        ])["pride_download_pride_PXD000001"]
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            self.assertEqual(T.run_rule(tmp, meta_cmd).returncode, 0)
+            files_dir = tmp / "results" / "proteomics" / "files" / "PXD000001"
+            files_dir.mkdir(parents=True, exist_ok=True)
+            (files_dir / "a.raw").write_text("STALE", encoding="utf-8")
+            result = T.run_rule(tmp, mutated_stale, {"PRIDE_NO_WRITE": "1"})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue((files_dir / "a.raw").is_file())
+
+    def test_pride_timeout_wrapper_policy_and_mutation(self):
+        cmds = T.debug_commands()
+        meta_cmd = cmds["pride_files_metadata_pride_PXD000001"]
+        dl_cmd = cmds["pride_download_pride_PXD000001"]
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            meta = tmp / "results" / "proteomics" / "metadata" / "PXD000001.files.json"
+            meta.write_text("STALE", encoding="utf-8")
+            result = T.run_rule(tmp, meta_cmd, {"STUB_TIMEOUT_FAIL": "1"})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(meta.exists(), "timeout left stale metadata output")
+            timeout_calls = T.read_calls(tmp, "timeout")
+            self.assertEqual(len(timeout_calls), 1)
+            self.assertIn("--signal=TERM", timeout_calls[0]["argv"])
+            self.assertIn("--kill-after=30s", timeout_calls[0]["argv"])
+            self.assertIn("3600s", timeout_calls[0]["argv"])
+
+            self.assertEqual(T.run_rule(tmp, meta_cmd).returncode, 0)
+            files_dir = tmp / "results" / "proteomics" / "files" / "PXD000001"
+            (files_dir).mkdir(parents=True, exist_ok=True)
+            (files_dir / "stale.raw").write_text("STALE", encoding="utf-8")
+            result = T.run_rule(tmp, dl_cmd, {"STUB_TIMEOUT_FAIL": "1"})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(files_dir.exists(), "timeout left stale download dir")
+
+        # Mutation: dropping the timeout wrapper makes a timed-out pridepy
+        # call look successful (the stub returns normally without the wrapper).
+        wrapper = "timeout --signal=TERM --kill-after=30s {config.pride_timeout_seconds}s \\\\\n"
+        mutated = T.debug_commands_mutated([(wrapper, "")])
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            result = T.run_rule(
+                tmp, mutated["pride_files_metadata_pride_PXD000001"],
+                {"STUB_TIMEOUT_FAIL": "1"},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class SampleNamesRuleTest(unittest.TestCase):

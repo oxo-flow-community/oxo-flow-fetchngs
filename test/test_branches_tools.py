@@ -2,6 +2,7 @@
 """Executed offline branch tests for sra-tools conversion, fastq-dl and Aspera."""
 import gzip
 import os
+import subprocess
 import sys
 import unittest
 
@@ -37,7 +38,7 @@ if os.environ.get('FASTQDL_MERGERS') == '1':
 '''
 
 ASCLI_STUB = r"""
-import json, os, stat, sys
+import json, os, stat, sys, time
 argv = sys.argv[1:]
 with open(os.environ['STUB_LOG'], 'a', encoding='utf-8') as fh:
     fh.write(json.dumps({
@@ -46,6 +47,8 @@ with open(os.environ['STUB_LOG'], 'a', encoding='utf-8') as fh:
                 'CONDA_PREFIX': os.environ.get('CONDA_PREFIX')},
     }) + '\n')
 if argv[:2] == ['conf', 'ascp'] and 'install' in argv:
+    if os.environ.get('ASCLI_SLEEP'):
+        time.sleep(float(os.environ['ASCLI_SLEEP']))
     sdk = os.path.join(os.environ['HOME'], '.aspera', 'sdk')
     os.makedirs(sdk, exist_ok=True)
     if os.environ.get('ASCLI_NO_ASCP') != '1':
@@ -397,6 +400,65 @@ class AsperaBranchTest(unittest.TestCase):
         self.assertEqual(mutated_home, "/usr/local/share/rubygems")
         with self.assertRaises(AssertionError):
             self.assertEqual(mutated_home, prefix + "/share/rubygems")
+
+    def test_aspera_sdk_bootstrap_concurrent_lock_and_mutation(self):
+        cmd = T.debug_commands(T.EDITS_ASPERA)["sra_fastq_aspera_sra_SRR9984183"]
+        new_block = '''if [ ! -d "${HOME}/.aspera/sdk" ]; then
+    mkdir -p "${HOME}/.aspera"
+    sdk_lock="${HOME}/.aspera/.ascp-install.lock"
+    while ! mkdir "$sdk_lock" 2>/dev/null; do
+        if [ -f "$sdk_lock/pid" ]; then
+            holder=$(cat "$sdk_lock/pid" 2>/dev/null || true)
+            if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
+                rm -rf "$sdk_lock"
+                continue
+            fi
+        fi
+        sleep 1
+    done
+    trap 'rm -rf "$sdk_lock"' EXIT
+    echo $$ > "$sdk_lock/pid"
+    if [ ! -d "${HOME}/.aspera/sdk" ]; then
+        ascli conf ascp install 1>&2
+    fi
+    rm -rf "$sdk_lock"
+    trap - EXIT
+fi'''
+        old_block = '''if [ ! -d "${HOME}/.aspera/sdk" ]; then
+    ascli conf ascp install 1>&2
+fi'''
+        mutated = T.debug_commands_mutated([
+            ('download_method = { default = "ftp"',
+             'download_method = { default = "aspera"'),
+            (new_block, old_block),
+        ])["sra_fastq_aspera_sra_SRR9984183"]
+
+        for label, command, expected in (
+            ("production", cmd, 1), ("old_lockless_mutation", mutated, 2),
+        ):
+            with self.subTest(label=label), T.test_workdir() as tmp:
+                self.install_stub(tmp)
+                T.write_runinfo_owned(tmp, "SRR9984183", [], T.DOWNLOAD_HEADER)
+                env = T.rule_env(tmp, {"ASCLI_SLEEP": "1"})
+                procs = [
+                    subprocess.Popen(
+                        ["bash", "-c", command], cwd=tmp, env=env,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    )
+                    for _ in range(2)
+                ]
+                for proc in procs:
+                    out, err = proc.communicate(timeout=30)
+                    self.assertEqual(proc.returncode, 0, err)
+                calls = T.read_calls(tmp, "ascli")
+                if label == "production":
+                    self.assertEqual(len(calls), 1, calls)
+                    self.assertTrue((tmp / "home" / ".aspera" / "sdk" / "ascp").is_file())
+                    self.assertTrue(
+                        (tmp / "home" / ".aspera" / "sdk" / "aspera_bypass_rsa.pem").is_file()
+                    )
+                else:
+                    self.assertGreaterEqual(len(calls), expected, calls)
 
 
 if __name__ == "__main__":
