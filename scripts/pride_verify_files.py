@@ -9,18 +9,23 @@ publishing it.  These checks make stale/failed PRIDE runs fail closed:
   records with non-empty, flat `fileName` values (PRIDE's archive layout is
   flat; rejecting path separators also prevents accidental traversal).
 * download mode (`<json> <file-list> <stage-dir>`): every selected file must
-  exist and be non-empty; optional `fileSizeBytes` must match exactly; an
-  optional `checksum` value is verified when it is a recognised MD5/SHA-1/
-  SHA-256/SHA-512 hex digest (PRIDE's per-record checksum field is often
-  empty and legacy records can carry SHA-1, so an unrecognised non-empty
-  value is reported as a warning rather than treated as a false mismatch).
+  exist and be non-empty; optional `fileSizeBytes` must match exactly, with
+  the PRIDE metadata convention that gzip-compressed files report their
+  uncompressed byte size (verified by streaming gzip to EOF; corrupt gzip
+  archives fail closed); an optional `checksum` value is verified when it is
+  a recognised MD5/SHA-1/SHA-256/SHA-512 hex digest (PRIDE's per-record
+  checksum field is often empty and legacy records can carry SHA-1, so an
+  unrecognised non-empty value is reported as a warning rather than treated
+  as a false mismatch).
 """
 
+import gzip
 import hashlib
 import json
 import os
 import re
 import sys
+import zlib
 
 DIGEST_LENGTHS = {32: "md5", 40: "sha1", 64: "sha256", 128: "sha512"}
 PREFIX_RE = re.compile(r"^(md5|sha1|sha256|sha512)\s*[:=]\s*(.+)$", re.IGNORECASE)
@@ -83,6 +88,28 @@ def compute_digest(path, algorithm):
     return digest.hexdigest()
 
 
+def is_gzip(path):
+    with open(path, "rb") as fin:
+        return fin.read(2) == b"\x1f\x8b"
+
+
+def gzip_uncompressed_size(name, path, limit=None):
+    total = 0
+    try:
+        with gzip.open(path, "rb") as fin:
+            for chunk in iter(lambda: fin.read(1024 * 1024), b""):
+                total += len(chunk)
+                if limit is not None and total > limit:
+                    fail(
+                        "PRIDE file size mismatch for {}: compressed {} bytes, "
+                        "decompressed size exceeds metadata fileSizeBytes "
+                        "{}".format(name, os.path.getsize(path), limit)
+                    )
+    except (OSError, EOFError, zlib.error) as error:
+        fail("cannot decompress gzip PRIDE file {}: {}".format(name, error))
+    return total
+
+
 def validate_metadata(json_path):
     records = load_metadata(json_path)
     print("Validated PRIDE metadata: {} file record(s)".format(len(records)))
@@ -120,11 +147,32 @@ def verify_downloads(json_path, list_path, directory):
                 expected_size = int(expected_size)
             except (TypeError, ValueError):
                 fail("invalid fileSizeBytes for {}: {!r}".format(name, expected_size))
-            if actual_size != expected_size:
-                fail(
-                    "PRIDE file size mismatch for {}: expected {}, got {}".format(
-                        name, expected_size, actual_size
+            if is_gzip(path):
+                # PRIDE's REST metadata reports the uncompressed byte
+                # count for gzip files (e.g. PXD000001's mztab.gz:
+                # metadata 497985, compressed 103845, decompressed
+                # 497985). Validate the gzip stream whenever a metadata
+                # size is present, accepting either the compressed on-disk
+                # size or the decompressed byte count; corrupt archives fail
+                # closed even when the compressed size happens to match.
+                uncompressed_size = gzip_uncompressed_size(
+                    name, path,
+                    limit=expected_size if actual_size != expected_size
+                    else None
+                )
+                if (actual_size != expected_size
+                        and uncompressed_size != expected_size):
+                    fail(
+                        "PRIDE file size mismatch for {}: expected {} "
+                        "(uncompressed metadata size), got {} compressed / "
+                        "{} decompressed".format(
+                            name, expected_size, actual_size, uncompressed_size
+                        )
                     )
+            elif actual_size != expected_size:
+                fail(
+                    "PRIDE file size mismatch for {}: expected {}, got "
+                    "{}".format(name, expected_size, actual_size)
                 )
         checksum = record.get("checksum")
         if checksum not in (None, ""):
