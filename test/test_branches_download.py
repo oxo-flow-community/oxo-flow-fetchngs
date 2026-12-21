@@ -108,6 +108,13 @@ import gzip, json, os, sys
 argv = sys.argv[1:]
 with open(os.environ['STUB_LOG'], 'a', encoding='utf-8') as fh:
     fh.write(json.dumps({'tool': 'pigz', 'argv': argv}) + '\n')
+if os.environ.get('PIGZ_EMPTY') == '1':
+    for a in argv:
+        if a.startswith('-') or a.isdigit() or not os.path.isfile(a):
+            continue
+        open(a + '.gz', 'wb').close()
+        os.remove(a)
+    sys.exit(0)
 for a in argv:
     if a.startswith('-') or a.isdigit() or not os.path.isfile(a):
         continue

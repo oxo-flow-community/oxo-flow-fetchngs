@@ -532,7 +532,7 @@ tail -n +2 "$tsv" | while read -r line; do
         out="$2"
         expected="$3"
         base=$(basename "$out")
-        if [ -f "$out" ] && printf '%s  %s\n' "$expected" "$base" | (cd "$fastq_dir" && md5sum -c - > /dev/null 2>&1); then
+        if [ -s "$out" ] && printf '%s  %s\n' "$expected" "$base" | (cd "$fastq_dir" && md5sum -c - > /dev/null 2>&1); then
             manifest_add_file "ngs/fastq/$base" "$out" "md5:$expected"
             return 0
         fi
@@ -773,6 +773,7 @@ tail -n +2 "$tsv" | while read -r line; do
         for f in ./*.fastq.gz; do
             [ -f "$f" ] || continue
             base=${f#./}
+            [ -s "$f" ] || { echo "ERROR: fasterq-dump/pigz produced an empty $base for $run" >&2; exit 1; }
             mv "$f" "$fastq_dir/$base"
             manifest_add_file "ngs/fastq/$base" "$fastq_dir/$base" size
             moved=$((moved + 1))
@@ -887,6 +888,7 @@ tail -n +2 "$tsv" | while read -r line; do
         for f in ./*.fastq.gz; do
             [ -f "$f" ] || continue
             base=${f#./}
+            [ -s "$f" ] || { echo "ERROR: fastq-dl produced an empty $base for $run" >&2; exit 1; }
             mv "$f" "$fastq_dir/$base"
             manifest_add_file "ngs/fastq/$base" "$fastq_dir/$base" size
             moved=$((moved + 1))
@@ -896,9 +898,17 @@ tail -n +2 "$tsv" | while read -r line; do
             echo "ERROR: fastq-dl did not produce ${run_id}-run-info.tsv for $run" >&2
             exit 1
         fi
+        if [ ! -s "${run_id}-run-info.tsv" ]; then
+            echo "ERROR: fastq-dl produced an empty ${run_id}-run-info.tsv for $run" >&2
+            exit 1
+        fi
         mv "${run_id}-run-info.tsv" "$meta_dir/"
         manifest_add_file "ngs/metadata/${run_id}-run-info.tsv" "$meta_dir/${run_id}-run-info.tsv" size
         if [ -f "${run_id}-run-mergers.tsv" ]; then
+            if [ ! -s "${run_id}-run-mergers.tsv" ]; then
+                echo "ERROR: fastq-dl produced an empty ${run_id}-run-mergers.tsv for $run" >&2
+                exit 1
+            fi
             mv "${run_id}-run-mergers.tsv" "$meta_dir/"
             manifest_add_file "ngs/metadata/${run_id}-run-mergers.tsv" "$meta_dir/${run_id}-run-mergers.tsv" size
         fi
@@ -1143,7 +1153,7 @@ tail -n +2 "$tsv" | while read -r line; do
         out="$2"
         expected="$3"
         base=$(basename "$out")
-        if [ -f "$out" ] && printf '%s  %s\\n' "$expected" "$base" | (cd "$fastq_dir" && md5sum -c - > /dev/null 2>&1); then
+        if [ -s "$out" ] && printf '%s  %s\\n' "$expected" "$base" | (cd "$fastq_dir" && md5sum -c - > /dev/null 2>&1); then
             manifest_add_file "ngs/fastq/$base" "$out" "md5:$expected"
             return 0
         fi
@@ -1151,6 +1161,7 @@ tail -n +2 "$tsv" | while read -r line; do
         # Upstream invokes the runtime-installed client with the RSA bypass
         # key (upstream script: `"$ASCP" ${args} -i "$BYPASS_KEY" ...`)
         "$ASCP" -QT -l 300m -P33001 -i "$BYPASS_KEY" "era-fasp@$url" "$out" || exit 1
+        [ -s "$out" ] || { echo "ERROR: ascp produced no/empty output for $base" >&2; exit 1; }
         printf '%s  %s\\n' "$expected" "$base" > "$md5_dir/${base}.md5"
         (cd "$fastq_dir" && md5sum -c "md5/${base}.md5") || exit 1
         manifest_add_file "ngs/fastq/$base" "$out" "md5:$expected"
@@ -1442,7 +1453,18 @@ target = true
 shell = """
 set -euo pipefail
 source scripts/download_manifest.sh
+list=""
+stage=""
+cleanup_download() {
+    if [ -n "$list" ]; then rm -f "$list"; fi
+    if [ -n "$stage" ]; then rm -rf "$stage"; fi
+    manifest_cleanup
+}
 manifest_begin "{output[0]}" "{sample}"
+# Install cleanup before setup work: failures between manifest_begin (which
+# removes the old published manifest) and the download must still remove the
+# unpublished temp manifest (plus any list/stage paths).
+trap cleanup_download EXIT
 wd=$(pwd)
 json="{input}"
 case "$json" in
@@ -1458,9 +1480,6 @@ files_dir="$outdir/proteomics/files/{sample}"
 parent=$(dirname "$files_dir")
 mkdir -p "$parent"
 list=$(mktemp "$parent/.pride_{sample}.files.XXXXXX")
-stage=""
-cleanup_download() { rm -f "$list"; if [ -n "$stage" ]; then rm -rf "$stage"; fi; manifest_cleanup; }
-trap cleanup_download EXIT
 
 # Clear stale project files before selecting/downloading: a failed run or a
 # changed project file list must never leave previous files looking valid.

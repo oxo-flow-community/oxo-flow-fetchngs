@@ -334,6 +334,130 @@ class PrideBranchTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertTrue((files_dir / "a.raw").is_file())
 
+    def test_pride_download_early_failure_cleanup_and_mutation(self):
+        cmds = T.debug_commands()
+        meta_cmd = cmds["pride_files_metadata_pride_PXD000001"]
+        dl_cmd = cmds["pride_download_pride_PXD000001"]
+        manifest_rel = Path("results") / "proteomics" / "manifests" / "PXD000001.pride_download.tsv"
+
+        def stale_manifest(tmp):
+            manifest = tmp / manifest_rel
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text("STALE\n", encoding="utf-8")
+            return manifest
+
+        # Failure at `mkdir -p "$parent"`: the old manifest was already
+        # removed by manifest_begin, and the unpublished temp manifest must
+        # still be cleaned up (no orphan .tmp.* and no stale manifest).
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            self.assertEqual(T.run_rule(tmp, meta_cmd).returncode, 0)
+            files_parent = tmp / "results" / "proteomics" / "files"
+            files_parent.rmdir()
+            files_parent.write_text("blocker\n", encoding="utf-8")
+            manifest = stale_manifest(tmp)
+            result = T.run_rule(tmp, dl_cmd)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(manifest.exists(), "failed run left the old manifest")
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
+            self.assertEqual(list(files_parent.parent.glob(".pride_*")), [])
+
+        # Failure at the rule's selection-list mktemp: same cleanup contract.
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            self.assertEqual(T.run_rule(tmp, meta_cmd).returncode, 0)
+            real_mktemp = shutil.which("mktemp")
+            self.assertTrue(real_mktemp)
+            body = (
+                "#!/usr/bin/env bash\n"
+                'for arg in "$@"; do\n'
+                '    case "$arg" in\n'
+                '        *"/.pride_PXD000001.files."*)\n'
+                '            echo "mktemp: injected failure" >&2\n'
+                '            exit 1\n'
+                '            ;;\n'
+                '    esac\n'
+                'done\n'
+                'exec "%s" "$@"\n' % real_mktemp
+            )
+            T.write_stub(tmp / "bin", "mktemp", body)
+            manifest = stale_manifest(tmp)
+            files_parent = tmp / "results" / "proteomics" / "files"
+            result = T.run_rule(tmp, dl_cmd)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("mktemp: injected failure", result.stderr)
+            self.assertFalse(manifest.exists(), "failed run left the old manifest")
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
+            self.assertEqual(list(files_parent.glob(".pride_*")), [])
+            self.assertEqual(list(files_parent.parent.glob(".pride_*")), [])
+
+        # Failure in path setup (`dirname` before mkdir/mktemp): same contract.
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            self.assertEqual(T.run_rule(tmp, meta_cmd).returncode, 0)
+            real_dirname = shutil.which("dirname")
+            self.assertTrue(real_dirname)
+            body = (
+                "#!/usr/bin/env bash\n"
+                'for arg in "$@"; do\n'
+                '    case "$arg" in\n'
+                '        */files/*)\n'
+                '            echo "dirname: injected failure" >&2\n'
+                '            exit 1\n'
+                '            ;;\n'
+                '    esac\n'
+                'done\n'
+                'exec "%s" "$@"\n' % real_dirname
+            )
+            T.write_stub(tmp / "bin", "dirname", body)
+            manifest = stale_manifest(tmp)
+            result = T.run_rule(tmp, dl_cmd)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("dirname: injected failure", result.stderr)
+            self.assertFalse(manifest.exists(), "failed run left the old manifest")
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
+            self.assertEqual(list((tmp / "results" / "proteomics").glob(".pride_*")), [])
+
+        # Mutation self-test: restoring the old ordering (trap installed after
+        # mktemp) leaks the temp manifest on the same mkdir failure, showing
+        # the executed assertions above catch the regression.
+        early = (
+            'manifest_begin "{output[0]}" "{sample}"\n'
+            "# Install cleanup before setup work: failures between manifest_begin (which\n"
+            "# removes the old published manifest) and the download must still remove the\n"
+            "# unpublished temp manifest (plus any list/stage paths).\n"
+            "trap cleanup_download EXIT\n"
+            "wd=$(pwd)\n"
+        )
+        old_early = (
+            'manifest_begin "{output[0]}" "{sample}"\n'
+            "wd=$(pwd)\n"
+        )
+        late = (
+            'parent=$(dirname "$files_dir")\n'
+            'mkdir -p "$parent"\n'
+            'list=$(mktemp "$parent/.pride_{sample}.files.XXXXXX")\n'
+        )
+        old_late = late + "trap cleanup_download EXIT\n"
+        mutated = T.debug_commands_mutated([
+            (early, old_early),
+            (late, old_late),
+        ])["pride_download_pride_PXD000001"]
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            self.assertEqual(T.run_rule(tmp, meta_cmd).returncode, 0)
+            files_parent = tmp / "results" / "proteomics" / "files"
+            files_parent.rmdir()
+            files_parent.write_text("blocker\n", encoding="utf-8")
+            manifest = stale_manifest(tmp)
+            result = T.run_rule(tmp, mutated)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(manifest.exists())
+            self.assertNotEqual(
+                list(manifest.parent.glob("*.tmp.*")), [],
+                "old ordering did not reproduce the leaked temp manifest",
+            )
+
     def test_pride_timeout_wrapper_policy_and_mutation(self):
         cmds = T.debug_commands()
         meta_cmd = cmds["pride_files_metadata_pride_PXD000001"]

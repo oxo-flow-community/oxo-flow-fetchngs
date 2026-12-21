@@ -22,15 +22,20 @@
 #   vdb-validate        prefetch archive validated by `vdb-validate`
 #   vdb-validate+md5    vdb-validate plus NCBI locate md5 containment match
 #   size                non-empty file with the recorded byte size only
+#                       (manifest_add_file rejects zero-byte files)
 #   pride-verified      checked by scripts/pride_verify_files.py (size and
 #                       recognised checksum when present in metadata)
 # Directory rows (prefetch run directories) record `-` as the byte count.
+# A failed run removes the previous published manifest and leaves no new one
+# or unpublished temp file behind.
 #
-# Usage (caller sets strict mode first and owns the EXIT trap):
+# Usage (caller sets strict mode first and owns the EXIT trap; install the
+# trap immediately after manifest_begin, before any setup work, so early
+# failures also remove the unpublished temp file):
 #   source scripts/download_manifest.sh
 #   manifest_begin <manifest_path>
 #   trap manifest_cleanup EXIT        # removes the unpublished temp file
-#   manifest_add_file <relpath> <abs_path> <integrity>
+#   manifest_add_file <relpath> <abs_path> <integrity>  # fails on missing/empty
 #   manifest_add <relpath> <bytes> <integrity>
 #   manifest_finish                   # atomic publish; caller may `trap - EXIT`
 
@@ -47,13 +52,16 @@ manifest_begin() {
     rm -f "$MANIFEST_PATH"
     MANIFEST_TMP="${MANIFEST_PATH}.tmp.$$"
     rm -f "$MANIFEST_TMP"
-    {
+    if ! {
         printf '# fetchngs download manifest v1\n'
         if [ -n "$MANIFEST_SAMPLE" ]; then
             printf '# sample\t%s\n' "$MANIFEST_SAMPLE"
         fi
         printf 'path\tbytes\tintegrity\n'
-    } > "$MANIFEST_TMP"
+    } > "$MANIFEST_TMP"; then
+        rm -f "$MANIFEST_TMP"
+        return 1
+    fi
 }
 
 manifest_cleanup() {
@@ -72,6 +80,7 @@ manifest_add_file() {
     local integrity="${3:?integrity token required}"
     local bytes
     [ -f "$file" ] || { echo "ERROR: manifest file missing: $file" >&2; return 1; }
+    [ -s "$file" ] || { echo "ERROR: manifest file is empty: $file" >&2; return 1; }
     bytes=$(wc -c < "$file" | tr -d ' ')
     manifest_add "$rel" "$bytes" "$integrity"
 }

@@ -91,7 +91,7 @@ tail -n +2 "$tsv" | while read -r line; do
         out="$2"
         expected="$3"
         base=$(basename "$out")
-        if [ -f "$out" ] && printf '%s  %s\n' "$expected" "$base" | (cd "$fastq_dir" && md5sum -c - > /dev/null 2>&1); then
+        if [ -s "$out" ] && printf '%s  %s\n' "$expected" "$base" | (cd "$fastq_dir" && md5sum -c - > /dev/null 2>&1); then
             manifest_add_file "ngs/fastq/$base" "$out" "md5:$expected"
             return 0
         fi

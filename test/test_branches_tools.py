@@ -27,15 +27,21 @@ while i < len(argv):
 prefix = opts.get('--prefix', 'P')
 run = opts.get('--accession', 'R')
 outdir = opts.get('--outdir', '.')
+empty = os.environ.get('FASTQDL_EMPTY', '')
 os.makedirs(outdir, exist_ok=True)
-for suffix in ('_1.fastq.gz', '_2.fastq.gz'):
-    with open(os.path.join(outdir, run + suffix), 'wb') as fh:
-        fh.write(('FQ:' + run + suffix + '\n').encode())
-with open(os.path.join(outdir, prefix + '-run-info.tsv'), 'w', encoding='utf-8') as fh:
-    fh.write('run\t%s\n' % run)
+if os.environ.get('FASTQDL_NO_FASTQ') != '1':
+    for suffix in ('_1.fastq.gz', '_2.fastq.gz'):
+        with open(os.path.join(outdir, run + suffix), 'wb') as fh:
+            if empty not in ('fastq', 'all'):
+                fh.write(('FQ:' + run + suffix + '\n').encode())
+if os.environ.get('FASTQDL_NO_RUNINFO') != '1':
+    with open(os.path.join(outdir, prefix + '-run-info.tsv'), 'w', encoding='utf-8') as fh:
+        if empty not in ('runinfo', 'all'):
+            fh.write('run\t%s\n' % run)
 if os.environ.get('FASTQDL_MERGERS') == '1':
     with open(os.path.join(outdir, prefix + '-run-mergers.tsv'), 'w', encoding='utf-8') as fh:
-        fh.write('merger\t%s\n' % run)
+        if empty not in ('mergers', 'all'):
+            fh.write('merger\t%s\n' % run)
 '''
 
 ASCLI_STUB = r"""
@@ -213,6 +219,54 @@ class FasterqBranchTest(unittest.TestCase):
                 self.assertEqual(argv[idx + 1], value)
 
 
+    def test_sratools_rejects_empty_fastq_outputs_and_mutation(self):
+        inline = T.debug_commands(T.EDITS_SRATOOLS)["sra_fastq_sratools_sra_SRR9984183"]
+        fallback = T.debug_commands()["sra_fastq_sratools_fallback_sra_SRR9984183"]
+        rows = [T.download_row(id="SRX1_SRR1", run_accession="SRR1", single_end="false")]
+        for label, cmd, manifest_name in (
+            ("inline", inline, "SRR9984183.sra_fastq_sratools.tsv"),
+            ("fallback-script", fallback, "SRR9984183.sra_fastq_sratools_fallback.tsv"),
+        ):
+            with self.subTest(label=label), T.test_workdir() as tmp:
+                self.install_stubs(tmp)
+                T.write_runinfo_owned(tmp, "SRR9984183", rows, T.DOWNLOAD_HEADER)
+                d = tmp / "results" / "ngs" / "sra" / "SRR9984183" / "SRR1"
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "SRR1.sra").write_bytes(b"x")
+                manifest = tmp / "results" / "ngs" / "manifests" / manifest_name
+                manifest.parent.mkdir(parents=True, exist_ok=True)
+                manifest.write_text("STALE\n", encoding="utf-8")
+                result = T.run_rule(tmp, cmd, {"PIGZ_EMPTY": "1"})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("produced an empty", result.stderr)
+                self.assertFalse(manifest.exists(), "failed run left the old manifest")
+                self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
+                fastq = tmp / "results" / "ngs" / "fastq"
+                self.assertEqual(list(fastq.glob("*.fastq.gz")), [])
+
+        # Mutation: reverting the inline rule to the old `-f` loop moves the
+        # zero-byte gzip into the published fastq directory before the
+        # manifest helper rejects it; the no-output assertion above catches it.
+        old_guard = (
+            '            [ -s "$f" ] || { echo "ERROR: fasterq-dump/pigz produced an empty $base for $run" >&2; exit 1; }\n'
+        )
+        mutated = T.debug_commands_mutated([
+            ('download_method = { default = "ftp"', 'download_method = { default = "sratools"'),
+            (old_guard, ""),
+        ])["sra_fastq_sratools_sra_SRR9984183"]
+        with T.test_workdir() as tmp:
+            self.install_stubs(tmp)
+            T.write_runinfo_owned(tmp, "SRR9984183", rows, T.DOWNLOAD_HEADER)
+            d = tmp / "results" / "ngs" / "sra" / "SRR9984183" / "SRR1"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "SRR1.sra").write_bytes(b"x")
+            result = T.run_rule(tmp, mutated, {"PIGZ_EMPTY": "1"})
+            self.assertNotEqual(result.returncode, 0)
+            leaked = tmp / "results" / "ngs" / "fastq" / "SRX1_SRR1_1.fastq.gz"
+            self.assertTrue(leaked.exists(), "old -f check did not move the empty file")
+            self.assertEqual(leaked.stat().st_size, 0)
+
+
 class FastqdlBranchTest(unittest.TestCase):
     def install_stub(self, tmp):
         T.write_stub(tmp / "bin", "fastq-dl", FASTQDL_STUB)
@@ -331,6 +385,81 @@ class FastqdlBranchTest(unittest.TestCase):
             self.assertFalse((fastq / "stale.fastq.gz").exists())
             self.assertEqual(list(tmp.glob(".fdl_*")), [])
             self.assertTrue(manifest.is_file())
+
+
+    def test_fastqdl_rejects_empty_and_missing_outputs_and_mutation(self):
+        cmd = T.debug_commands(T.EDITS_FASTQDL_NOARGS)["sra_fastq_fastqdl_sra_SRR9984183"]
+        rows = [T.download_row(id="SRX1_SRR1", run_accession="SRR1", fastq_1="ftp://example/a.fastq.gz")]
+        header = ["id", "run_accession", "fastq_1", "fastq_aspera"]
+        scenarios = [
+            ("empty_fastq", {"FASTQDL_EMPTY": "fastq"},
+             "fastq-dl produced an empty SRR1_1.fastq.gz"),
+            ("empty_runinfo", {"FASTQDL_EMPTY": "runinfo"},
+             "fastq-dl produced an empty SRX1_SRR1-run-info.tsv"),
+            ("empty_mergers", {"FASTQDL_EMPTY": "mergers", "FASTQDL_MERGERS": "1"},
+             "fastq-dl produced an empty SRX1_SRR1-run-mergers.tsv"),
+            ("missing_fastq", {"FASTQDL_NO_FASTQ": "1"},
+             "fastq-dl produced no .fastq.gz files"),
+            ("missing_runinfo", {"FASTQDL_NO_RUNINFO": "1"},
+             "fastq-dl did not produce"),
+        ]
+        for label, env, expected in scenarios:
+            with self.subTest(label=label), T.test_workdir() as tmp:
+                self.install_stub(tmp)
+                T.write_runinfo_owned(tmp, "SRR9984183", rows, header)
+                manifest = tmp / "results" / "ngs" / "manifests" / "SRR9984183.sra_fastq_fastqdl.tsv"
+                manifest.parent.mkdir(parents=True, exist_ok=True)
+                manifest.write_text("STALE\n", encoding="utf-8")
+                result = T.run_rule(tmp, cmd, env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+                self.assertFalse(manifest.exists(), "failed run left the old manifest")
+                self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
+                fastq = tmp / "results" / "ngs" / "fastq"
+                meta = tmp / "results" / "ngs" / "metadata"
+                for path in list(fastq.glob("*.fastq.gz")) + list(meta.glob("*")):
+                    self.assertGreater(path.stat().st_size, 0, "%s was published empty" % path)
+                if label in ("empty_fastq", "missing_fastq"):
+                    self.assertEqual(list(fastq.glob("*.fastq.gz")), [])
+                if label in ("empty_runinfo", "missing_runinfo"):
+                    self.assertFalse((meta / "SRX1_SRR1-run-info.tsv").exists())
+                if label == "empty_mergers":
+                    self.assertTrue((meta / "SRX1_SRR1-run-info.tsv").is_file())
+                    self.assertFalse((meta / "SRX1_SRR1-run-mergers.tsv").exists())
+
+        # Mutation: reverting the guards to the old `-f` checks moves the
+        # zero-byte outputs into the published dirs before the manifest helper
+        # rejects them; the non-empty-published-file assertions catch it.
+        old_fastq_guard = (
+            '            [ -s "$f" ] || { echo "ERROR: fastq-dl produced an empty $base for $run" >&2; exit 1; }\n'
+        )
+        old_runinfo_guard = (
+            '        if [ ! -s "${run_id}-run-info.tsv" ]; then\n'
+            '            echo "ERROR: fastq-dl produced an empty ${run_id}-run-info.tsv for $run" >&2\n'
+            '            exit 1\n'
+            '        fi\n'
+        )
+        mutated = T.debug_commands_mutated([
+            ('download_method = { default = "ftp"', 'download_method = { default = "fastq-dl"'),
+            (old_fastq_guard, ""),
+            (old_runinfo_guard, ""),
+        ])["sra_fastq_fastqdl_sra_SRR9984183"]
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            T.write_runinfo_owned(tmp, "SRR9984183", rows, header)
+            result = T.run_rule(tmp, mutated, {"FASTQDL_EMPTY": "fastq"})
+            self.assertNotEqual(result.returncode, 0)
+            leaked = tmp / "results" / "ngs" / "fastq" / "SRR1_1.fastq.gz"
+            self.assertTrue(leaked.exists(), "old -f check did not move the empty fastq")
+            self.assertEqual(leaked.stat().st_size, 0)
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            T.write_runinfo_owned(tmp, "SRR9984183", rows, header)
+            result = T.run_rule(tmp, mutated, {"FASTQDL_EMPTY": "runinfo"})
+            self.assertNotEqual(result.returncode, 0)
+            leaked = tmp / "results" / "ngs" / "metadata" / "SRX1_SRR1-run-info.tsv"
+            self.assertTrue(leaked.exists(), "old -f check did not move the empty run-info")
+            self.assertEqual(leaked.stat().st_size, 0)
 
 
 class AsperaBranchTest(unittest.TestCase):

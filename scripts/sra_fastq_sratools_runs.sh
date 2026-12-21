@@ -143,6 +143,7 @@ tail -n +2 "$tsv" | while read -r line; do
         for f in ./*.fastq.gz; do
             [ -f "$f" ] || continue
             base=${f#./}
+            [ -s "$f" ] || { echo "ERROR: fasterq-dump/pigz produced an empty $base for $run" >&2; exit 1; }
             mv "$f" "$fastq_dir/$base"
             manifest_add_file "ngs/fastq/$base" "$fastq_dir/$base" size
             moved=$((moved + 1))

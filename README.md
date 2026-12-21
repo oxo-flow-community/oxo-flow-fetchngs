@@ -289,7 +289,7 @@ branches.
 | SRA_RUNINFO_TO_FTP | `sra_runinfo_to_ftp` | python 3.9.5 (`envs/python39.yaml`) | `sra_runinfo_to_ftp.py` verbatim (2.0.0 unchanged from 1.13.0), with the port's `lineterminator="\n"` fix so `cut -f` lookups work. Output `<id>.runinfo_ftp.tsv` → `ngs/metadata/`. |
 | SRA_FETCH_FASTQ `--sample_names` + SRA_NCBI_LOOKUP (2.0.0) | `sra_sample_names` | python 3.13.7 (`envs/python313.yaml`) | Port of `sraReadSampleNames`, `sraCheckSampleNames`, `resolveSampleNames` and the `sampleName*` helpers of `subworkflows/local/sra_fetch_fastq/main.nf` / `utils_nfcore_fetchngs_pipeline/main.nf`, plus the upstream `bin/sra_ncbi_lookup.py` verbatim for the GEO/organism lookup. Resolves run > experiment > sample > study precedence, fallback chains, collisions, shared-sample checks, 200-character limits and the report; writes `ngs/samplesheet/sample_names_report.tsv`, `ngs/metadata/ncbi_lookup.tsv` (only when needed) and a port-side run mapping `ngs/metadata/sample_names.tsv` read by the download/samplesheet rules. Deviation: validation runs after the metadata fetch (upstream validates at pipeline start); naming problems still fail before any FastQ download. Live check against GSM4907283 reproduced the upstream names (`SRR13055517_GSM4907283_PanCK-ROI009_Homo_sapiens_OTHER`) and sample labels. |
 | SRA_FASTQ_FTP | `sra_fastq_ftp` | wget 1.25.0, gzip 1.14, coreutils (`envs/gzip-wget.yaml`, full closure pinned) | wget flags `-t 5 -nv -w 5 --random-wait -c -T 60`, `<prefix>[_1\|_2].fastq.gz` naming (prefix = `--sample_names` name or `<experiment>_<run>`) and `echo md5 … \| md5sum -c` verification byte-identical; each download is staged in a fresh per-file temp dir, md5-verified, then atomically renamed, and a corrupt pre-existing file is removed first so `-c` cannot append to it; fastq → `ngs/fastq/`, md5 → `ngs/fastq/md5/`. Upstream 2.0.0 resource change (PR 411): 1 CPU / 1 GB. The produced file set (single- vs paired-end, per-run names) is data-dependent, so the declared output is a per-instance completion manifest (`ngs/manifests/<sample>.sra_fastq_ftp.tsv`, written atomically after every verified file; see below) — md5 verification in the command stays the correctness gate. Runs without an FTP link are routed to the per-run sratools fallback by default (`sra_tools_fallback = true`, upstream `branch` triage); an explicit `sra_tools_fallback = false` skips them with a warning and the samplesheet writes ENA links/blank columns for them (no dangling local paths). |
-| FASTQDL | `sra_fastq_fastqdl` | fastq-dl 4.0.1 (`envs/fastq-dl.yaml`, the upstream 2.0.0 module pin; full closure pinned) | When-gated on `download_method = "fastq-dl"`. `fastq-dl {extra_fastqdl_args} --prefix <id> --accession <run> --cpus 2 --outdir .` — the upstream script with `ext.args = params.extra_fastqdl_args` (2.0.0 PR 415). Runs with neither FTP nor fasp link are triaged to the sratools fallback rules (upstream `branch`), enabled unconditionally for this method. The tool's `<run>[_1\|_2].fastq.gz` outputs move to `ngs/fastq/`, `<id>-run-info.tsv` (+ paired-run `<id>-run-mergers.tsv`, upstream optional) to `ngs/metadata/`. Deviations: `retries = 1` (the module carries no `error_retry` label), and the port keeps 2 threads / 12 GB (upstream `process_medium` is 6 / 36 GB). |
+| FASTQDL | `sra_fastq_fastqdl` | fastq-dl 4.0.1 (`envs/fastq-dl.yaml`, the upstream 2.0.0 module pin; full closure pinned) | When-gated on `download_method = "fastq-dl"`. `fastq-dl {extra_fastqdl_args} --prefix <id> --accession <run> --cpus 2 --outdir .` — the upstream script with `ext.args = params.extra_fastqdl_args` (2.0.0 PR 415). Runs with neither FTP nor fasp link are triaged to the sratools fallback rules (upstream `branch`), enabled unconditionally for this method. The tool's `<run>[_1\|_2].fastq.gz` outputs move to `ngs/fastq/`, `<id>-run-info.tsv` (+ paired-run `<id>-run-mergers.tsv`, upstream optional) to `ngs/metadata/`; missing or zero-byte outputs fail the rule before publishing. Deviations: `retries = 1` (the module carries no `error_retry` label), and the port keeps 2 threads / 12 GB (upstream `process_medium` is 6 / 36 GB). |
 | CUSTOM_SRATOOLSNCBISETTINGS + SRATOOLS_PREFETCH | `sra_prefetch` | sra-tools 3.2.1 + curl 8.14.1 (`envs/sra-tools-curl.yaml`, upstream 2.0.0 module env; full closure pinned) | When-gated branch, off by default (`download_method = "sratools"` + `dbgap_key` empty): per-run `prefetch` under the upstream `retry_with_backoff` policy (5 attempts / 1 s base / 100 s max) + `vdb-validate <run>` and, when the archive carries no checksums, an md5 comparison against the NCBI locate endpoint. One `ngs/custom/user-settings.mkfg` is copied from an existing `vdb-config -o n NCBI_SETTINGS` file when present, otherwise written with a GUID and cloud identity reporting, published as upstream. SRA records land in `ngs/sra/<id>/` (intermediates; upstream leaves them in the work directory). |
 | SRATOOLS_FASTERQDUMP | `sra_fastq_sratools` | sra-tools 3.2.1 + pigz 2.8 (`envs/sra-tools-pigz.yaml`, upstream 2.0.0 module env; full closure pinned) | When-gated on `download_method = "sratools"`; depends on `sra_prefetch`. Consumes the per-run prefetch directories. `fasterq-dump --split-files --include-technical --threads 2 --outfile <prefix>.fastq` + the paired-run guard `mv <prefix>.fastq <prefix> \|\| echo 'No third file'` (ncbi/sra-tools#865) + `pigz --no-name --processes 2`. Files land in `ngs/fastq/`; the split files are `<prefix>_1.fastq` / `<prefix>_2.fastq` (plus the `<prefix>.fastq` "third file", moved aside), so paired runs produce `<prefix>_1.fastq.gz` / `<prefix>_2.fastq.gz`. |
 | Per-run sratools fallback (upstream FETCHNGS `branch`: runs without FTP/fasp links — gated on `sra_tools_fallback` for ftp/aspera, unconditionally for fastq-dl) | `sra_prefetch_fallback` + `sra_fastq_sratools_fallback` | same sra-tools envs as above (`envs/sra-tools-curl.yaml` / `envs/sra-tools-pigz.yaml`) | On by default for `ftp`/`aspera` (`sra_tools_fallback = true`) and unconditional for `fastq-dl`; processes exactly the rows whose metadata has neither `fastq_1` nor `fastq_aspera` (re-derived from the runinfo tsv), mirroring the sratools-method rules. The FTP rule keeps the runs that do have links. A configured dbGaP certificate flows into the triage too, like upstream. |
@@ -435,9 +435,13 @@ branches.
   `md5:<hex>`, `vdb-validate`, `vdb-validate+md5`, `size`, or
   `pride-verified`) written atomically only after the whole rule succeeds.
   An unchanged sample is therefore skipped by the engine instead of
-  re-executing the shell and re-md5ing every FastQ, while a failed run
-  removes the previous manifest (and its temp file) at start and fails
-  closed. `--rerun` still re-executes the shell, re-verifies/repairs every
+  re-executing the shell and re-md5ing every FastQ. Manifest file rows are
+  fail-closed on non-empty content (`manifest_add_file` rejects missing or
+  zero-byte files; rules also reject empty FastQ/run-info/run-mergers outputs
+  before moving them into place). A failed run removes the previous manifest
+  (and its temp file) at start and leaves no new manifest or orphan temp file
+  behind, including failures during rule setup before the download begins.
+  `--rerun` still re-executes the shell, re-verifies/repairs every
   file through the existing md5/vdb-validate checks, and rewrites the
   manifest. A rule that legitimately selects or produces no files writes a
   header-only manifest (done, nothing to do), distinguishing it from a
@@ -493,12 +497,15 @@ cleanup, Aspera `GEM_HOME` preservation/prefix-fallback regression and
 concurrent SDK-bootstrap lock, PRIDE stale/metadata/checksum/timeout checks,
 fallback opt-out samplesheet links, per-rule completion-manifest content
 (paths, byte sizes, integrity tokens) and stale-manifest removal on failure,
-header-only manifests for empty selections, and mutation self-tests that
-restore the old fallback/wget/checksum/timeout/lockless behavior),
-`test/test_manifest_contract.py` (static rule/output + helper-script
+including early setup-failure cleanup before the download starts, zero-byte/
+missing FastQ/run-info/mergers rejection, header-only manifests for empty
+selections, and mutation self-tests that
+restore the old fallback/wget/checksum/timeout/lockless or non-empty-check
+behavior), `test/test_manifest_contract.py` (static rule/output + helper-script
 manifest wiring, required `--manifest` failure branches, atomic
-helper finish/failure cleanup, and mutation self-tests reverting the
-`output = []`/manifest/`--manifest` wiring), strict-shell and
+helper finish/failure cleanup, non-empty file-entry contract and
+mutation self-tests reverting the `output = []`/manifest/`--manifest`/`-s`
+wiring), strict-shell and
 lookup-field-union regression tests in `test/test_scripts.py`, workflow/metadata
 consistency checks, a
 dry-run matrix (default, PRIDE-only, `skip_download`, `sample_names`, all

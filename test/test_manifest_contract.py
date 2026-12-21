@@ -85,6 +85,24 @@ def check_contract(text):
     for name, rule in rules.items():
         if name not in DOWNLOAD_RULES:
             assert "manifests/" not in rule["output"], name
+    # Non-empty output guards: helper file rows reject zero-byte files and
+    # the FastQ/run-info/mergers rules reject empty outputs before moving
+    # them into place.
+    helper = (SCRIPTS / "download_manifest.sh").read_text(encoding="utf-8")
+    assert '[ -s "$file" ]' in helper, "manifest_add_file does not require non-empty files"
+    assert "manifest file is empty" in helper
+    for name in ("sra_fastq_sratools", "sra_fastq_fastqdl"):
+        assert '[ -s "$f" ]' in rules[name]["shell"], name
+    fastqdl = rules["sra_fastq_fastqdl"]["shell"]
+    assert '[ ! -s "${run_id}-run-info.tsv" ]' in fastqdl
+    assert '[ ! -s "${run_id}-run-mergers.tsv" ]' in fastqdl
+    # The PRIDE cleanup trap must be installed before any setup work that can
+    # fail (manifest_begin already removed the old manifest).
+    pride = rules["pride_download"]["shell"]
+    begin = pride.index("manifest_begin")
+    trap = pride.index("trap cleanup_download EXIT", begin)
+    for setup in ('mkdir -p "$parent"', 'mktemp "$parent/.pride_'):
+        assert trap < pride.index(setup, begin), ("pride_download trap after setup", setup)
     # Helper scripts require --manifest and clean their temp on failure.
     for script in ("sra_prefetch_runs.sh", "sra_fastq_sratools_runs.sh",
                    "sra_fastq_ftp_aspera_runs.sh"):
@@ -94,6 +112,8 @@ def check_contract(text):
         assert "--manifest is required" in body, script
         assert "manifest_begin" in body and "manifest_finish" in body, script
         assert "trap manifest_cleanup EXIT" in body, script
+        if script == "sra_fastq_sratools_runs.sh":
+            assert '[ -s "$f" ]' in body, script
 
 
 class ManifestContractTest(unittest.TestCase):
@@ -190,6 +210,89 @@ class ManifestContractTest(unittest.TestCase):
             self.assertIn("manifest file missing", result.stderr)
             self.assertFalse(Path(manifest).exists(), "failed run left the old manifest")
             self.assertEqual(list(Path(manifest).parent.glob("*.tmp.*")), [])
+
+    def test_manifest_add_file_requires_non_empty_and_mutation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = os.path.join(tmp, "manifests", "S1.tsv")
+            empty = os.path.join(tmp, "empty.bin")
+            ws = os.path.join(tmp, "whitespace.tsv")
+            data = os.path.join(tmp, "data.bin")
+            Path(empty).write_bytes(b"")
+            Path(ws).write_bytes(b" \t\n")
+            Path(data).write_bytes(b"12345")
+            os.makedirs(os.path.dirname(manifest), exist_ok=True)
+            Path(manifest).write_text("STALE\n", encoding="utf-8")
+
+            add_cmd = (
+                'set -euo pipefail; source scripts/download_manifest.sh; '
+                'manifest_begin "$1" "S1"; trap manifest_cleanup EXIT; '
+                'manifest_add_file "ngs/fastq/S1.fastq.gz" "$2" "size"'
+            )
+            result = subprocess.run(
+                ["bash", "-c", add_cmd, "bash", manifest, empty],
+                cwd=ROOT, capture_output=True, text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("manifest file is empty", result.stderr)
+            self.assertFalse(Path(manifest).exists(), "failed run left the old manifest")
+            self.assertEqual(list(Path(manifest).parent.glob("*.tmp.*")), [])
+
+            Path(manifest).write_text("STALE\n", encoding="utf-8")
+            result = subprocess.run(
+                ["bash", "-c", add_cmd, "bash", manifest, os.path.join(tmp, "missing")],
+                cwd=ROOT, capture_output=True, text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("manifest file missing", result.stderr)
+            self.assertFalse(Path(manifest).exists(), "failed run left the old manifest")
+            self.assertEqual(list(Path(manifest).parent.glob("*.tmp.*")), [])
+
+            # `non-empty` is byte-size > 0 (the `size` token does not validate
+            # content): a whitespace-only 3-byte file is accepted and records
+            # its exact byte size; real non-empty data passes unchanged.
+            success = (
+                'set -euo pipefail; source scripts/download_manifest.sh; '
+                'manifest_begin "$1" "S1"; trap manifest_cleanup EXIT; '
+                'manifest_add_file "ngs/fastq/S1.fastq.gz" "$2" "size"; '
+                'manifest_add_file "ngs/metadata/ws-run-info.tsv" "$3" "size"; '
+                'manifest_finish; trap - EXIT'
+            )
+            result = subprocess.run(
+                ["bash", "-c", success, "bash", manifest, data, ws],
+                cwd=ROOT, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(Path(manifest).read_text().splitlines()[-2:], [
+                "ngs/fastq/S1.fastq.gz\t5\tsize",
+                "ngs/metadata/ws-run-info.tsv\t3\tsize",
+            ])
+            self.assertEqual(list(Path(manifest).parent.glob("*.tmp.*")), [])
+
+            # Mutation: reverting `-s` to the old `-f` check accepts a zero-byte
+            # file and records a 0-byte manifest row (the defect).
+            helper = (SCRIPTS / "download_manifest.sh").read_text(encoding="utf-8")
+            self.assertIn('[ -s "$file" ]', helper)
+            mutated = helper.replace('[ -s "$file" ]', '[ -f "$file" ]', 1)
+            self.assertNotEqual(mutated, helper)
+            mutated_helper = Path(tmp) / "mutated_download_manifest.sh"
+            mutated_helper.write_text(mutated, encoding="utf-8")
+            mutated_manifest = os.path.join(tmp, "mutated_manifests", "S1.tsv")
+            mutated_cmd = (
+                'set -euo pipefail; source "$1"; '
+                'manifest_begin "$2" "S1"; trap manifest_cleanup EXIT; '
+                'manifest_add_file "ngs/fastq/S1.fastq.gz" "$3" "size"; '
+                'manifest_finish; trap - EXIT'
+            )
+            result = subprocess.run(
+                ["bash", "-c", mutated_cmd, "bash", str(mutated_helper),
+                 mutated_manifest, empty],
+                cwd=ROOT, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                Path(mutated_manifest).read_text().splitlines()[-1],
+                "ngs/fastq/S1.fastq.gz\t0\tsize",
+            )
 
 
 if __name__ == "__main__":
