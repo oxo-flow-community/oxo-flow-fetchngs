@@ -207,11 +207,38 @@ class FtpBranchTest(unittest.TestCase):
             self.assertTrue(any("SRR3" in line for line in result.stderr.splitlines())
                             or "no FTP link" in result.stderr)
 
-            # Rerun with valid files: no wget call (verified md5 reuse).
+            # Declared completion manifest: one row per verified file with
+            # exact byte size and the verified ENA md5; no temp debris.
+            manifest = tmp / "results" / "ngs" / "manifests" / "SRR9984183.sra_fastq_ftp.tsv"
+            manifest_rows = manifest.read_text().splitlines()
+            self.assertEqual(manifest_rows[:3], [
+                "# fetchngs download manifest v1",
+                "# sample\tSRR9984183",
+                "path\tbytes\tintegrity",
+            ])
+            self.assertEqual(
+                [line.split("\t") for line in manifest_rows[3:]],
+                [
+                    ["ngs/fastq/SRX1_SRR1_1.fastq.gz",
+                     str(len(expected["SRX1_SRR1_1.fastq.gz"])),
+                     "md5:" + T.md5_hex(T.payload_for(url1))],
+                    ["ngs/fastq/SRX1_SRR1_2.fastq.gz",
+                     str(len(expected["SRX1_SRR1_2.fastq.gz"])),
+                     "md5:" + T.md5_hex(T.payload_for(url2))],
+                    ["ngs/fastq/SRX2_SRR2.fastq.gz",
+                     str(len(expected["SRX2_SRR2.fastq.gz"])),
+                     "md5:" + T.md5_hex(T.payload_for(url3))],
+                ],
+            )
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
+
+            # Rerun with valid files: no wget call (verified md5 reuse) and
+            # the manifest is rewritten identically.
             T.clear_calls(tmp)
             result = T.run_rule(tmp, cmd)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(T.read_calls(tmp, "wget"), [])
+            self.assertEqual(manifest.read_text().splitlines(), manifest_rows)
 
             # Corrupt one file: only that file is re-downloaded and repaired.
             (fastq / "SRX1_SRR1_1.fastq.gz").write_bytes(b"corrupt")
@@ -222,8 +249,10 @@ class FtpBranchTest(unittest.TestCase):
             self.assertEqual(len(calls), 1)
             self.assertEqual((fastq / "SRX1_SRR1_1.fastq.gz").read_bytes(), expected["SRX1_SRR1_1.fastq.gz"])
             self.assertEqual(list(fastq.glob(".fetch_*")), [])
+            self.assertEqual(manifest.read_text().splitlines(), manifest_rows)
 
-        # Failure branch: md5 mismatch fails the rule (no fake green).
+        # Failure branch: md5 mismatch fails the rule (no fake green) and
+        # removes a stale completion manifest and temp file.
         bad = [
             T.download_row(
                 id="SRX1_SRR1", run_accession="SRR1", fastq_1=url1,
@@ -233,9 +262,14 @@ class FtpBranchTest(unittest.TestCase):
         with T.test_workdir() as tmp:
             T.write_stub(tmp / "bin", "wget", WGET_STUB)
             self.write_fixture(tmp, bad)
+            manifest = tmp / "results" / "ngs" / "manifests" / "SRR9984183.sra_fastq_ftp.tsv"
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text("STALE\n", encoding="utf-8")
             result = T.run_rule(tmp, cmd)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("FAILED", result.stdout + result.stderr)
+            self.assertFalse(manifest.exists(), "failed rule left a stale manifest")
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
 
         # Failure branch: wget exit status propagates (fail-closed).
         good = [
@@ -250,6 +284,26 @@ class FtpBranchTest(unittest.TestCase):
             result = T.run_rule(tmp, cmd, {"WGET_FAIL": "1"})
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse((tmp / "results" / "ngs" / "fastq" / "SRX1_SRR1.fastq.gz").exists())
+
+    def test_ftp_linkless_rows_write_header_only_manifest(self):
+        cmd = T.debug_commands()["sra_fastq_ftp_sra_SRR9984183"]
+        rows = [T.download_row(id="SRX3_SRR3", run_accession="SRR3", single_end="true")]
+        with T.test_workdir() as tmp:
+            T.write_stub(tmp / "bin", "wget", WGET_STUB)
+            self.write_fixture(tmp, rows)
+            manifest = tmp / "results" / "ngs" / "manifests" / "SRR9984183.sra_fastq_ftp.tsv"
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text("STALE\n", encoding="utf-8")
+            result = T.run_rule(tmp, cmd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(manifest.read_text().splitlines(), [
+                "# fetchngs download manifest v1",
+                "# sample\tSRR9984183",
+                "path\tbytes\tintegrity",
+            ])
+            # A link-less row is skipped; the manifest still records that the
+            # rule completed (header only), clearing the stale sentinel.
+            self.assertEqual(T.read_calls(tmp, "wget"), [])
 
     def test_ftp_aspera_fallback_partitions_rows_and_uses_sample_names(self):
         cmds = T.debug_commands(T.EDITS_ASPERA)
@@ -291,6 +345,20 @@ class FtpBranchTest(unittest.TestCase):
             )
             self.assertEqual(len(T.read_calls(tmp, "wget")), 2)
             self.assertEqual((fastq / "CUSTOM2_1.fastq.gz").read_bytes(), T.payload_for(url1))
+            manifest = (tmp / "results" / "ngs" / "manifests" /
+                        "SRR9984183.sra_fastq_ftp_aspera_fallback.tsv")
+            manifest_rows = manifest.read_text().splitlines()
+            self.assertEqual(manifest_rows[:2], [
+                "# fetchngs download manifest v1", "path\tbytes\tintegrity"])
+            self.assertEqual(
+                [line.split("\t") for line in manifest_rows[2:]],
+                [
+                    ["ngs/fastq/CUSTOM2_1.fastq.gz", str(len(T.payload_for(url1))),
+                     "md5:" + T.md5_hex(T.payload_for(url1))],
+                    ["ngs/fastq/CUSTOM2_2.fastq.gz", str(len(T.payload_for(url2))),
+                     "md5:" + T.md5_hex(T.payload_for(url2))],
+                ],
+            )
 
             # Corrupt fallback file repair must also stage in a fresh temp
             # path (append-aware wget stub exposes the old -c -O hazard).
@@ -301,6 +369,7 @@ class FtpBranchTest(unittest.TestCase):
             self.assertEqual(len(T.read_calls(tmp, "wget")), 1)
             self.assertEqual((fastq / "CUSTOM2_1.fastq.gz").read_bytes(), T.payload_for(url1))
             self.assertEqual(list(fastq.glob(".fetch_*")), [])
+            self.assertEqual(manifest.read_text().splitlines(), manifest_rows)
 
 
 class PrefetchBranchTest(unittest.TestCase):
@@ -343,6 +412,14 @@ class PrefetchBranchTest(unittest.TestCase):
             self.assertIn('/LIBS/GUID = "', content)
             self.assertIn('report_instance_identity = "true"', content)
             self.assertIn("5 1 100", result.stdout)
+            manifest = tmp / "results" / "ngs" / "manifests" / "SRR9984183.sra_prefetch.tsv"
+            self.assertEqual(manifest.read_text().splitlines(), [
+                "# fetchngs download manifest v1",
+                "# sample\tSRR9984183",
+                "path\tbytes\tintegrity",
+                "ngs/sra/SRR9984183/SRR1\t-\tvdb-validate+md5",
+                "ngs/sra/SRR9984183/SRR2\t-\tvdb-validate+md5",
+            ])
 
     def test_fallback_prefetch_filters_linked_rows_and_reports_md5_mismatch(self):
         cmds = T.debug_commands()
@@ -357,22 +434,39 @@ class PrefetchBranchTest(unittest.TestCase):
             self.assertEqual([c["argv"][-1] for c in prefetch], ["SRR1"])
             sra_dir = tmp / "results" / "ngs" / "sra" / "SRR9984183"
             self.assertEqual(sorted(p.name for p in sra_dir.iterdir() if p.is_dir()), ["SRR1"])
+            manifest = tmp / "results" / "ngs" / "manifests" / "SRR9984183.sra_prefetch_fallback.tsv"
+            self.assertEqual(manifest.read_text().splitlines(), [
+                "# fetchngs download manifest v1",
+                "# sample\tSRR9984183",
+                "path\tbytes\tintegrity",
+                "ngs/sra/SRR9984183/SRR1\t-\tvdb-validate+md5",
+            ])
 
-        # Checksum-mismatch branch: locate md5 does not contain the local md5.
+        # Checksum-mismatch branch: locate md5 does not contain the local md5,
+        # and a stale completion manifest is removed.
         with T.test_workdir() as tmp:
             self.install_stubs(tmp)
             self.write_rows(tmp)
+            manifest = tmp / "results" / "ngs" / "manifests" / "SRR9984183.sra_prefetch_fallback.tsv"
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text("STALE\n", encoding="utf-8")
             result = T.run_rule(tmp, cmd, {"VALID_MD5": "0" * 32})
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("MD5 sum check failed", result.stderr)
+            self.assertFalse(manifest.exists())
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
 
-        # Checksums-ok branch: curl is not called.
+        # Checksums-ok branch: curl is not called and the manifest records
+        # the vdb-validate integrity token.
         with T.test_workdir() as tmp:
             self.install_stubs(tmp)
             self.write_rows(tmp)
             result = T.run_rule(tmp, cmd, {"VDB_OUTPUT": "checksums ok"})
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(T.read_calls(tmp, "curl"), [])
+            manifest = tmp / "results" / "ngs" / "manifests" / "SRR9984183.sra_prefetch_fallback.tsv"
+            self.assertEqual(manifest.read_text().splitlines()[-1],
+                             "ngs/sra/SRR9984183/SRR1\t-\tvdb-validate")
 
     def test_dbgap_certificate_ngc_and_jwt_forwarding(self):
         rows = [T.download_row(id="SRX1_SRR1", run_accession="SRR1", fastq_1="", fastq_aspera="")]
@@ -398,6 +492,9 @@ class PrefetchBranchTest(unittest.TestCase):
         with T.test_workdir() as tmp:
             self.install_stubs(tmp)
             self.write_rows(tmp)
+            manifest = tmp / "results" / "ngs" / "manifests" / "SRR9984183.sra_prefetch_fallback.tsv"
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text("STALE\n", encoding="utf-8")
             result = T.run_rule(tmp, cmd, {"PREFETCH_FAIL": "1"})
             self.assertNotEqual(result.returncode, 0)
             prefetch = T.read_calls(tmp, "prefetch")
@@ -405,6 +502,8 @@ class PrefetchBranchTest(unittest.TestCase):
             sleeps = T.read_calls(tmp, "sleep")
             self.assertEqual([c["argv"][0] for c in sleeps], ["1", "2", "4", "8"])
             self.assertIn("Failed after 5 attempts", result.stderr)
+            self.assertFalse(manifest.exists())
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
 
 
 if __name__ == "__main__":

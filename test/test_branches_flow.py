@@ -33,6 +33,10 @@ if argv[0] == 'stream-files-metadata':
             {'fileName': 'b.mgf', 'fileCategory': {'value': 'PEAK'}},
             {'fileName': 'c.sdrf.tsv', 'fileCategory': {'value': 'EXPERIMENTAL DESIGN'}},
         ]
+    elif os.environ.get('PRIDE_NO_SELECTED') == '1':
+        records = [
+            {'fileName': 'z.bin', 'fileCategory': {'value': 'OTHER'}},
+        ]
     else:
         records = [
             {'fileName': 'a.raw', 'fileCategory': {'value': 'RAW'}},
@@ -123,6 +127,21 @@ class PrideBranchTest(unittest.TestCase):
             files_dir = tmp / "results" / "proteomics" / "files" / "PXD000001"
             self.assertEqual(sorted(p.name for p in files_dir.iterdir()), ["a.raw", "c.sdrf.tsv"])
             self.assertEqual((files_dir / "a.raw").read_text(), "PRIDE:a.raw")
+            manifest = tmp / "results" / "proteomics" / "manifests" / "PXD000001.pride_download.tsv"
+            manifest_rows = manifest.read_text().splitlines()
+            self.assertEqual(manifest_rows[:3], [
+                "# fetchngs download manifest v1",
+                "# sample\tPXD000001",
+                "path\tbytes\tintegrity",
+            ])
+            self.assertEqual(
+                sorted(tuple(line.split("\t")) for line in manifest_rows[3:]),
+                sorted([
+                    ("proteomics/files/PXD000001/a.raw", "11", "pride-verified"),
+                    ("proteomics/files/PXD000001/c.sdrf.tsv", "16", "pride-verified"),
+                ]),
+            )
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
             downloads = T.read_calls(tmp, "pridepy")[1:]
             self.assertEqual(len(downloads), 2)
             for call in downloads:
@@ -143,7 +162,36 @@ class PrideBranchTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             files_dir = tmp / "results" / "proteomics" / "files" / "PXD000001"
             self.assertEqual(sorted(p.name for p in files_dir.iterdir()), ["a.raw", "b.mgf", "c.sdrf.tsv"])
+            manifest = tmp / "results" / "proteomics" / "manifests" / "PXD000001.pride_download.tsv"
+            self.assertEqual(
+                sorted(tuple(line.split("\t"))[0] for line in manifest.read_text().splitlines()[3:]),
+                [
+                    "proteomics/files/PXD000001/a.raw",
+                    "proteomics/files/PXD000001/b.mgf",
+                    "proteomics/files/PXD000001/c.sdrf.tsv",
+                ],
+            )
             self.assertEqual(len(T.read_calls(tmp, "pridepy")), 4)
+
+    def test_pride_empty_selection_writes_header_only_manifest(self):
+        cmds = T.debug_commands()
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            self.assertEqual(
+                T.run_rule(tmp, cmds["pride_files_metadata_pride_PXD000001"],
+                           {"PRIDE_NO_SELECTED": "1"}).returncode, 0
+            )
+            result = T.run_rule(tmp, cmds["pride_download_pride_PXD000001"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            files_dir = tmp / "results" / "proteomics" / "files" / "PXD000001"
+            self.assertTrue(files_dir.is_dir())
+            self.assertEqual(list(files_dir.iterdir()), [])
+            manifest = tmp / "results" / "proteomics" / "manifests" / "PXD000001.pride_download.tsv"
+            self.assertEqual(manifest.read_text().splitlines(), [
+                "# fetchngs download manifest v1",
+                "# sample\tPXD000001",
+                "path\tbytes\tintegrity",
+            ])
 
     def test_pride_empty_output_error_branches(self):
         cmds = T.debug_commands()
@@ -212,11 +260,17 @@ class PrideBranchTest(unittest.TestCase):
             files_dir.mkdir(parents=True, exist_ok=True)
             (files_dir / "a.raw").write_text("STALE", encoding="utf-8")
             (files_dir / "stale.raw").write_text("STALE", encoding="utf-8")
+            manifest = tmp / "results" / "proteomics" / "manifests" / "PXD000001.pride_download.tsv"
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text("STALE\n", encoding="utf-8")
             # A silent download failure (pridepy exits 0 without writing) must
-            # not pass on the stale a.raw and must clear previous files.
+            # not pass on the stale a.raw and must clear previous files and
+            # the stale completion manifest.
             result = T.run_rule(tmp, dl_cmd, {"PRIDE_NO_WRITE": "1"})
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(files_dir.exists(), "stale files_dir survived failed download")
+            self.assertFalse(manifest.exists())
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
 
             result = T.run_rule(tmp, dl_cmd)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -252,6 +306,8 @@ class PrideBranchTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("checksum mismatch", result.stderr)
             self.assertFalse(files_dir.exists())
+            self.assertFalse(manifest.exists())
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
 
             # Mutation self-test: removing the verification step makes the
             # same checksum-mismatched download look successful.

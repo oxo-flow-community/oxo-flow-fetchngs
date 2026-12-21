@@ -131,6 +131,25 @@ class FasterqBranchTest(unittest.TestCase):
             single = by_run["SRR2"]
             self.assertIn("SRX2_SRR2.fastq", single["argv"])
             self.assertNotIn("CUSTOM1", single["argv"])
+            manifest = tmp / "results" / "ngs" / "manifests" / "SRR9984183.sra_fastq_sratools.tsv"
+            manifest_rows = manifest.read_text().splitlines()
+            self.assertEqual(manifest_rows[:3], [
+                "# fetchngs download manifest v1",
+                "# sample\tSRR9984183",
+                "path\tbytes\tintegrity",
+            ])
+            self.assertEqual(
+                [line.split("\t") for line in manifest_rows[3:]],
+                [
+                    ["ngs/fastq/CUSTOM1_1.fastq.gz",
+                     str((fastq / "CUSTOM1_1.fastq.gz").stat().st_size), "size"],
+                    ["ngs/fastq/CUSTOM1_2.fastq.gz",
+                     str((fastq / "CUSTOM1_2.fastq.gz").stat().st_size), "size"],
+                    ["ngs/fastq/SRX2_SRR2.fastq.gz",
+                     str((fastq / "SRX2_SRR2.fastq.gz").stat().st_size), "size"],
+                ],
+            )
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
 
     def test_fallback_filters_linked_rows_and_missing_prefetch_fails(self):
         cmd = T.debug_commands()["sra_fastq_sratools_fallback_sra_SRR9984183"]
@@ -158,14 +177,20 @@ class FasterqBranchTest(unittest.TestCase):
                 ["SRX2_SRR2_1.fastq.gz", "SRX2_SRR2_2.fastq.gz"],
             )
 
-        # Missing prefetch directory is a hard failure, not a silent skip.
+        # Missing prefetch directory is a hard failure, not a silent skip,
+        # and must remove a stale completion manifest.
         with T.test_workdir() as tmp:
             self.install_stubs(tmp)
             rows_only = [T.download_row(id="SRX2_SRR2", run_accession="SRR2", single_end="false")]
             T.write_runinfo_owned(tmp, "SRR9984183", rows_only, T.DOWNLOAD_HEADER)
+            manifest = tmp / "results" / "ngs" / "manifests" / "SRR9984183.sra_fastq_sratools_fallback.tsv"
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text("STALE\n", encoding="utf-8")
             result = T.run_rule(tmp, cmd)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("prefetched SRA directory", result.stderr)
+            self.assertFalse(manifest.exists())
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
 
     def test_dbgap_certificate_reaches_fasterq_dump(self):
         rows = [T.download_row(id="SRX1_SRR1", run_accession="SRR1", single_end="false")]
@@ -234,6 +259,25 @@ class FastqdlBranchTest(unittest.TestCase):
             )
             self.assertEqual((fastq / "SRR1_1.fastq.gz").read_bytes(), b"FQ:SRR1_1.fastq.gz\n")
             self.assertEqual(list(tmp.glob(".fdl_*")), [])
+            manifest = tmp / "results" / "ngs" / "manifests" / "SRR9984183.sra_fastq_fastqdl.tsv"
+            manifest_rows = manifest.read_text().splitlines()
+            self.assertEqual(manifest_rows[:3], [
+                "# fetchngs download manifest v1",
+                "# sample\tSRR9984183",
+                "path\tbytes\tintegrity",
+            ])
+            self.assertEqual(
+                [line.split("\t") for line in manifest_rows[3:]],
+                [
+                    ["ngs/fastq/SRR1_1.fastq.gz", "19", "size"],
+                    ["ngs/fastq/SRR1_2.fastq.gz", "19", "size"],
+                    ["ngs/metadata/SRX1_SRR1-run-info.tsv", "9", "size"],
+                    ["ngs/fastq/SRR2_1.fastq.gz", "19", "size"],
+                    ["ngs/fastq/SRR2_2.fastq.gz", "19", "size"],
+                    ["ngs/metadata/SRX2_SRR2-run-info.tsv", "9", "size"],
+                ],
+            )
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
 
     def test_fastqdl_without_extra_args_optional_mergers_and_failure(self):
         cmd = T.debug_commands(T.EDITS_FASTQDL_NOARGS)["sra_fastq_fastqdl_sra_SRR9984183"]
@@ -249,6 +293,16 @@ class FastqdlBranchTest(unittest.TestCase):
             meta = tmp / "results" / "ngs" / "metadata"
             self.assertTrue((meta / "SRX1_SRR1-run-info.tsv").is_file())
             self.assertTrue((meta / "SRX1_SRR1-run-mergers.tsv").is_file())
+            manifest = tmp / "results" / "ngs" / "manifests" / "SRR9984183.sra_fastq_fastqdl.tsv"
+            self.assertEqual(
+                [line.split("\t")[0] for line in manifest.read_text().splitlines()[3:]],
+                [
+                    "ngs/fastq/SRR1_1.fastq.gz",
+                    "ngs/fastq/SRR1_2.fastq.gz",
+                    "ngs/metadata/SRX1_SRR1-run-info.tsv",
+                    "ngs/metadata/SRX1_SRR1-run-mergers.tsv",
+                ],
+            )
 
         with T.test_workdir() as tmp:
             self.install_stub(tmp)
@@ -256,10 +310,15 @@ class FastqdlBranchTest(unittest.TestCase):
             stale = tmp / ".fdl_SRR9984183_SRR1"
             stale.mkdir()
             (stale / "stale.fastq.gz").write_bytes(b"stale")
+            manifest = tmp / "results" / "ngs" / "manifests" / "SRR9984183.sra_fastq_fastqdl.tsv"
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text("STALE\n", encoding="utf-8")
             result = T.run_rule(tmp, cmd, {"FASTQDL_FAIL": "1"})
             self.assertNotEqual(result.returncode, 0)
             # Pre-clean removes stale files left by a previous failed attempt.
             self.assertFalse((stale / "stale.fastq.gz").exists())
+            self.assertFalse(manifest.exists())
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
             # A retry succeeds without leaking stale/temp files.
             T.clear_calls(tmp)
             result = T.run_rule(tmp, cmd)
@@ -271,6 +330,7 @@ class FastqdlBranchTest(unittest.TestCase):
             )
             self.assertFalse((fastq / "stale.fastq.gz").exists())
             self.assertEqual(list(tmp.glob(".fdl_*")), [])
+            self.assertTrue(manifest.is_file())
 
 
 class AsperaBranchTest(unittest.TestCase):
@@ -318,13 +378,37 @@ class AsperaBranchTest(unittest.TestCase):
                 self.assertIn(token, argv)
             self.assertTrue(argv[argv.index("-i") + 1].endswith("aspera_bypass_rsa.pem"))
             self.assertTrue(any(a.startswith("era-fasp@fasp.example:") for a in argv))
+            manifest = tmp / "results" / "ngs" / "manifests" / "SRR9984183.sra_fastq_aspera.tsv"
+            manifest_rows = manifest.read_text().splitlines()
+            self.assertEqual(manifest_rows[:3], [
+                "# fetchngs download manifest v1",
+                "# sample\tSRR9984183",
+                "path\tbytes\tintegrity",
+            ])
+            self.assertEqual(
+                [line.split("\t") for line in manifest_rows[3:]],
+                [
+                    ["ngs/fastq/SRX1_SRR1_1.fastq.gz",
+                     str(len(expected["SRX1_SRR1_1.fastq.gz"])),
+                     "md5:" + T.md5_hex(T.payload_for(f1))],
+                    ["ngs/fastq/SRX1_SRR1_2.fastq.gz",
+                     str(len(expected["SRX1_SRR1_2.fastq.gz"])),
+                     "md5:" + T.md5_hex(T.payload_for(f2))],
+                    ["ngs/fastq/SRX2_SRR2.fastq.gz",
+                     str(len(expected["SRX2_SRR2.fastq.gz"])),
+                     "md5:" + T.md5_hex(T.payload_for(f3))],
+                ],
+            )
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
 
-            # Rerun: SDK + valid md5 outputs mean no ascli/ascp call.
+            # Rerun: SDK + valid md5 outputs mean no ascli/ascp call; the
+            # manifest is rewritten identically.
             T.clear_calls(tmp)
             result = T.run_rule(tmp, cmd)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(T.read_calls(tmp, "ascli"), [])
             self.assertEqual(T.read_calls(tmp, "ascp"), [])
+            self.assertEqual(manifest.read_text().splitlines(), manifest_rows)
 
             # Corrupt one output: exactly one ascp re-download repairs it.
             (fastq / "SRX1_SRR1_2.fastq.gz").write_bytes(b"bad")
@@ -333,8 +417,10 @@ class AsperaBranchTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(len(T.read_calls(tmp, "ascp")), 1)
             self.assertEqual((fastq / "SRX1_SRR1_2.fastq.gz").read_bytes(), expected["SRX1_SRR1_2.fastq.gz"])
+            self.assertEqual(manifest.read_text().splitlines(), manifest_rows)
 
-        # Error branches: missing SDK binary, missing bypass key and md5 mismatch.
+        # Error branches: missing SDK binary, missing bypass key and md5
+        # mismatch fail closed and remove a stale completion manifest.
         for env_flag, needle in (
             ("ASCLI_NO_ASCP", "ascp not found"),
             ("ASCLI_NO_BYPASS", "Bypass key not found"),
@@ -342,9 +428,14 @@ class AsperaBranchTest(unittest.TestCase):
             with T.test_workdir() as tmp:
                 self.install_stub(tmp)
                 T.write_runinfo_owned(tmp, "SRR9984183", rows, T.DOWNLOAD_HEADER)
+                manifest = tmp / "results" / "ngs" / "manifests" / "SRR9984183.sra_fastq_aspera.tsv"
+                manifest.parent.mkdir(parents=True, exist_ok=True)
+                manifest.write_text("STALE\n", encoding="utf-8")
                 result = T.run_rule(tmp, cmd, {env_flag: "1"})
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(needle, result.stderr)
+                self.assertFalse(manifest.exists())
+                self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
         bad = [T.download_row(
             id="SRX1_SRR1", run_accession="SRR1", fastq_aspera=f3,
             md5_1="0" * 32, single_end="true",
@@ -352,9 +443,14 @@ class AsperaBranchTest(unittest.TestCase):
         with T.test_workdir() as tmp:
             self.install_stub(tmp)
             T.write_runinfo_owned(tmp, "SRR9984183", bad, T.DOWNLOAD_HEADER)
+            manifest = tmp / "results" / "ngs" / "manifests" / "SRR9984183.sra_fastq_aspera.tsv"
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text("STALE\n", encoding="utf-8")
             result = T.run_rule(tmp, cmd)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("FAILED", result.stdout + result.stderr)
+            self.assertFalse(manifest.exists())
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
 
     def gem_home_for(self, cmd, env_extra):
         with T.test_workdir() as tmp:

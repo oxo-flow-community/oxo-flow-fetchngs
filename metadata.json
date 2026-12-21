@@ -13,7 +13,7 @@
     "license": "MIT"
   },
   "created": "2026-08-15",
-  "updated": "2026-12-20",
+  "updated": "2026-12-22",
   "domain": "genomics",
   "tags": [
     "sra",
@@ -65,7 +65,7 @@
     "aspera-cli",
     "pridepy"
   ],
-  "description": "Fetch metadata and raw data from public databases: SRA/ENA/DDBJ/GEO sequencing runs and PRIDE proteomics projects. Given a list of database identifiers — run accessions (SRR/ERR/DRR), experiments, studies, biosamples, GEO series, or PRIDE project ids (PXD) — the pipeline retrieves ENA run metadata, downloads FastQ files (FTP by default, or sra-tools/Aspera/fastq-dl; link-less runs fall back to sra-tools like upstream), validates FTP/Aspera downloads against their ENA md5 sums and sra-tools archives with vdb-validate, and auto-creates a samplesheet plus sample id-mappings and a MultiQC mappings config under ngs/, ready for downstream nf-core pipelines (including the mag 5.x, detaxizer and viralmetagenome samplesheet formats). Overlapping accessions are deduplicated like upstream .unique(). PRIDE project files are listed and downloaded under proteomics/. Optional --sample_names names runs from templates, with an NCBI GEO lookup and a report.",
+    "description": "Fetch metadata and raw data from public databases: SRA/ENA/DDBJ/GEO sequencing runs and PRIDE proteomics projects. Given a list of database identifiers — run accessions (SRR/ERR/DRR), experiments, studies, biosamples, GEO series, or PRIDE project ids (PXD) — the pipeline retrieves ENA run metadata, downloads FastQ files (FTP by default, or sra-tools/Aspera/fastq-dl; link-less runs fall back to sra-tools like upstream), validates FTP/Aspera downloads against their ENA md5 sums and sra-tools archives with vdb-validate, and auto-creates a samplesheet plus sample id-mappings and a MultiQC mappings config under ngs/, ready for downstream nf-core pipelines (including the mag 5.x, detaxizer and viralmetagenome samplesheet formats). Every file-producing download rule declares a per-instance completion manifest (ngs/manifests/<sample>.<rule>.tsv; PRIDE proteomics/manifests/<sample>.pride_download.tsv) listing the verified/produced paths, byte sizes and integrity tokens, written atomically after success so unchanged samples are skipped; all inline rule shells and shared download scripts run under `set -euo pipefail`. Overlapping accessions are deduplicated like upstream .unique(). PRIDE project files are listed and downloaded under proteomics/. Optional --sample_names names runs from templates, with an NCBI GEO lookup and a report.",
   "installation": {
     "engine": "oxo-flow >= 0.35.0 (tested with 0.36.1)",
     "toolchain": "conda environments — content-addressed pinned specs under envs/*.yaml (bioconda/conda-forge; full installed closure pinned, seeded from the upstream nf-core/fetchngs 2.0.0 module environment.yml/conda-lock files), declared as `conda = \"envs/<name>.yaml\"` per rule; no container runtime required",
@@ -74,7 +74,7 @@
       "reference data: none — the workflow downloads data from public archives; no genome FASTA, annotation or indices required",
       "network: outbound access to ENA over FTP (wget -t 5 -nv -w 5 --random-wait -c -T 60, 2 retries); the sratools branch needs NCBI SRA outbound access (prefetch/fasterq-dump) plus the NCBI locate endpoint (locate.ncbi.nlm.nih.gov) for md5 verification of checksum-less prefetch archives; the aspera branch needs ENA fasp on port 33001 and outbound internet at runtime (the 4.28.0 aspera-cli package downloads the ascp client via `ascli conf ascp install`); the fastq-dl branch queries ENA and downloads from ENA's own mirrors; the PRIDE branch reaches www.ebi.ac.uk and ftp.pride.ebi.ac.uk (each pridepy call bounded by pride_timeout_seconds, default 3600 s, because pridepy's internal HTTP clients lack timeouts); --sample_names with GSM rows or geo_* fields also reaches NCBI E-utilities",
       "compute: up to 2 CPUs / 12 GB per rule (FTP 1 thread/1 GB, sra-tools conversion 2 threads/8 GB, fastq-dl 2 threads/12 GB, metadata 1 thread/6 GB); download and metadata rules carry 4 h time limits",
-      "disk: results/ngs/fastq/ grows with the downloaded FastQ files plus md5/ checksums; results/ngs/metadata/ holds the runinfo tables (raw, filtered, and fastq-dl tables); results/proteomics/files/<PXD>/ grows with the selected PRIDE files; samplesheet/ stays small"
+      "disk: results/ngs/fastq/ grows with the downloaded FastQ files plus md5/ checksums; results/ngs/metadata/ holds the runinfo tables (raw, filtered, and fastq-dl tables); results/ngs/manifests/ and results/proteomics/manifests/ hold the small per-instance completion manifests; results/proteomics/files/<PXD>/ grows with the selected PRIDE files; samplesheet/ stays small"
     ]
   },
   "repo_url": "https://github.com/oxo-flow-community/oxo-flow-fetchngs",

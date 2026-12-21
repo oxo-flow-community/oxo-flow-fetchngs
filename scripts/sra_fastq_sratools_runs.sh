@@ -8,26 +8,49 @@
 # See sra_prefetch_runs.sh for the sibling comment about the frozen inline
 # copies in main.oxoflow.
 #
-# Usage: sra_fastq_sratools_runs.sh [--fallback] <runinfo_ftp.tsv> <sra_dir> \
-#        <fastq_dir> [certificate] [sample_names_map]
+# Usage: sra_fastq_sratools_runs.sh [--fallback] --manifest <manifest.tsv> \
+#        <runinfo_ftp.tsv> <sra_dir> <fastq_dir> [certificate] [sample_names_map]
 #   --fallback  only process runs without FTP/fasp links (same filter as
 #               sra_prefetch_runs.sh --fallback)
+#   --manifest  completion manifest path (declared rule output; see
+#               scripts/download_manifest.sh) — required
 #   certificate dbGaP authorized-access certificate; `.ngc` -> `--ngc`,
 #               `.jwt` -> `--perm` (upstream SRATOOLS_FASTERQDUMP script logic)
 #   sample_names_map  run -> sample_name mapping from --sample_names; the
 #               outfile prefix is `sample_name` when set, else `<experiment>_<run>`
-set -eu
+set -euo pipefail
 
 fallback=false
-if [ "${1:-}" = "--fallback" ]; then
-    fallback=true
-    shift
-fi
+manifest=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --fallback)
+            fallback=true
+            shift
+            ;;
+        --manifest)
+            manifest="${2:?manifest path required}"
+            shift 2
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
 tsv="${1:?runinfo tsv required}"
 sra_dir="${2:?sra dir required}"
 fastq_dir="${3:?fastq dir required}"
 cert="${4:-}"
 name_map="${5:-}"
+[ -n "$manifest" ] || { echo "ERROR: --manifest is required" >&2; exit 2; }
+
+source scripts/download_manifest.sh
+manifest_begin "$manifest" "$(basename "$sra_dir")"
+trap manifest_cleanup EXIT
 
 mkdir -p "$fastq_dir"
 
@@ -116,7 +139,17 @@ tail -n +2 "$tsv" | while read -r line; do
             mv "$outfile" "$prefix" || echo 'No third file'
         fi
         pigz --no-name --processes 2 ./*.fastq
-        mv ./*.fastq.gz "$fastq_dir/"
+        moved=0
+        for f in ./*.fastq.gz; do
+            [ -f "$f" ] || continue
+            base=${f#./}
+            mv "$f" "$fastq_dir/$base"
+            manifest_add_file "ngs/fastq/$base" "$fastq_dir/$base" size
+            moved=$((moved + 1))
+        done
+        [ "$moved" -gt 0 ] || { echo "ERROR: fasterq-dump/pigz produced no .fastq.gz for $run" >&2; exit 1; }
     )
     rm -rf "$d"
 done
+manifest_finish
+trap - EXIT

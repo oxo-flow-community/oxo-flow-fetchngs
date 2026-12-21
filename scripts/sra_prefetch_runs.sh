@@ -9,25 +9,49 @@
 # logic inline: its rendered command is frozen by the byte-identical dry-run
 # contract, so new branches live here instead.
 #
-# Usage: sra_prefetch_runs.sh [--fallback] <runinfo_ftp.tsv> <sra_dir> [certificate]
+# Usage: sra_prefetch_runs.sh [--fallback] --manifest <manifest.tsv> \
+#        <runinfo_ftp.tsv> <sra_dir> [certificate]
 #   --fallback  only process runs whose metadata has NEITHER an FTP link
 #               (fastq_1) NOR a fasp link (fastq_aspera) — the upstream
 #               branch condition `!meta.fastq_aspera && !meta.fastq_1`
+#   --manifest  completion manifest path (declared rule output; see
+#               scripts/download_manifest.sh) — required
 #   certificate dbGaP authorized-access certificate; `.ngc` -> `--ngc`,
 #               `.jwt` -> `--perm` (upstream SRATOOLS_PREFETCH shell logic;
 #               like upstream the certificate is also honoured on the triage
 #               branches — upstream passes params.dbgap_key to the sratools
 #               subworkflow for every download method)
-set -eu
+set -euo pipefail
 
 fallback=false
-if [ "${1:-}" = "--fallback" ]; then
-    fallback=true
-    shift
-fi
+manifest=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --fallback)
+            fallback=true
+            shift
+            ;;
+        --manifest)
+            manifest="${2:?manifest path required}"
+            shift 2
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
 tsv="${1:?runinfo tsv required}"
 sra_dir="${2:?sra dir required}"
 cert="${3:-}"
+[ -n "$manifest" ] || { echo "ERROR: --manifest is required" >&2; exit 2; }
+
+source scripts/download_manifest.sh
+manifest_begin "$manifest" "$(basename "$sra_dir")"
+trap manifest_cleanup EXIT
 
 mkdir -p "$sra_dir"
 
@@ -94,6 +118,7 @@ tail -n +2 "$tsv" | while read -r line; do
         # check file integrity using vdb-validate or (when archive contains
         # no checksums) md5sum (upstream retry_with_backoff.sh; sra-tools
         # 3.2.1 prefetch writes a per-run directory)
+        integrity="vdb-validate"
         vdb-validate "$run" > vdb-validate_result.txt 2>&1 || exit 1
         if grep -q "checksums missing" vdb-validate_result.txt; then
             VALID_MD5SUMS=$(curl --silent --fail --location --retry 3 --retry-delay 60 "https://locate.ncbi.nlm.nih.gov/sdl/2/retrieve?filetype=run&acc=$run")
@@ -102,6 +127,12 @@ tail -n +2 "$tsv" | while read -r line; do
                 echo "MD5 sum check failed" 1>&2
                 exit 1
             fi
+            integrity="vdb-validate+md5"
         fi
+        # manifest_add resolves MANIFEST_TMP to an absolute path, so it works
+        # from this subshell (cwd is the prefetch directory).
+        manifest_add "ngs/sra/$(basename "$sra_dir")/$run" "-" "$integrity"
     )
 done
+manifest_finish
+trap - EXIT
