@@ -11,7 +11,10 @@
 
 # Requires the caller to set `header` to the runinfo TSV header line.
 col_of() {
-    printf '%s\n' "$header" | tr '\t' '\n' | grep -nx "$1" | cut -d: -f1
+    # A column absent from the header is an expected branch (the caller
+    # treats the empty result as "no value"); under `set -o pipefail` grep's
+    # no-match exit status would otherwise abort the strict rule shell.
+    printf '%s\n' "$header" | tr '\t' '\n' | grep -nx "$1" | cut -d: -f1 || true
 }
 
 # field_of <line> <column-number>: the field, or empty when the column is absent.

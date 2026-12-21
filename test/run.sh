@@ -90,6 +90,14 @@ grep -q "env=conda" "$tmpdir/dry-default.txt"
 fail_if_match "env=singularity" "$tmpdir/dry-default.txt"
 fail_if_match "env=docker" "$tmpdir/dry-default.txt"
 fail_if_match "env=system" "$tmpdir/dry-default.txt"
+# Download rules declare per-instance completion manifests keyed by sample/
+# group; the former output=[] fan-out and no-pipefail preflight warnings are
+# gone.
+grep -q "results/ngs/manifests/SRR9984183.sra_fastq_ftp.tsv" "$tmpdir/dry-default.txt"
+grep -q "results/ngs/manifests/SRR9984183.sra_prefetch_fallback.tsv" "$tmpdir/dry-default.txt"
+grep -q "results/proteomics/manifests/PXD000001.pride_download.tsv" "$tmpdir/dry-default.txt"
+fail_if_match "SCI-AGG-RACE" "$tmpdir/dry-default.txt"
+fail_if_match "SCI-PIPE-FAIL-DISABLED" "$tmpdir/dry-default.txt"
 # Every planned rule reports env=conda (no container/system backend left).
 python3 - "$tmpdir/dry-default.txt" <<'PY'
 import re, sys
@@ -137,17 +145,26 @@ for pipeline in ampliseq atacseq detaxizer mag metatdenovo rnaseq sarek taxprofi
 done
 "$OXO" dry-run main.oxoflow --download_method sratools > "$tmpdir/dry-sratools.txt" 2>&1
 grep -q "sra_prefetch_sra_SRR9984183" "$tmpdir/dry-sratools.txt"
+grep -q "results/ngs/manifests/SRR9984183.sra_prefetch.tsv" "$tmpdir/dry-sratools.txt"
+grep -q "results/ngs/manifests/SRR9984183.sra_fastq_sratools.tsv" "$tmpdir/dry-sratools.txt"
 "$OXO" dry-run main.oxoflow --download_method sratools --dbgap_key dummy.ngc > "$tmpdir/dry-dbgap.txt" 2>&1
 grep -q "sra_prefetch_dbgap_sra_SRR9984183" "$tmpdir/dry-dbgap.txt"
 grep -q "sra_fastq_sratools_dbgap_sra_SRR9984183" "$tmpdir/dry-dbgap.txt"
+grep -q "results/ngs/manifests/SRR9984183.sra_prefetch_dbgap.tsv" "$tmpdir/dry-dbgap.txt"
+grep -q "results/ngs/manifests/SRR9984183.sra_fastq_sratools_dbgap.tsv" "$tmpdir/dry-dbgap.txt"
 fail_if_match "sra_prefetch_sra_SRR9984183" "$tmpdir/dry-dbgap.txt"
 "$OXO" dry-run main.oxoflow --download_method aspera > "$tmpdir/dry-aspera.txt" 2>&1
 grep -q "sra_fastq_aspera_sra_SRR9984183" "$tmpdir/dry-aspera.txt"
+grep -q "results/ngs/manifests/SRR9984183.sra_fastq_aspera.tsv" "$tmpdir/dry-aspera.txt"
+grep -q "results/ngs/manifests/SRR9984183.sra_fastq_ftp_aspera_fallback.tsv" "$tmpdir/dry-aspera.txt"
 "$OXO" dry-run main.oxoflow --download_method fastq-dl extra_fastqdl_args='--protocol https' > "$tmpdir/dry-fastqdl.txt" 2>&1
 grep -q "sra_fastq_fastqdl_sra_SRR9984183" "$tmpdir/dry-fastqdl.txt"
+grep -q "results/ngs/manifests/SRR9984183.sra_fastq_fastqdl.tsv" "$tmpdir/dry-fastqdl.txt"
 grep -q -- "--protocol https" "$tmpdir/dry-fastqdl.txt"
 "$OXO" dry-run main.oxoflow --sra_tools_fallback true > "$tmpdir/dry-fallback.txt" 2>&1
 grep -q "sra_prefetch_fallback_sra_SRR9984183" "$tmpdir/dry-fallback.txt"
+grep -q "results/ngs/manifests/SRR9984183.sra_prefetch_fallback.tsv" "$tmpdir/dry-fallback.txt"
+grep -q "results/ngs/manifests/SRR9984183.sra_fastq_sratools_fallback.tsv" "$tmpdir/dry-fallback.txt"
 "$OXO" dry-run main.oxoflow --sra_tools_fallback false > "$tmpdir/dry-nofallback.txt" 2>&1
 fail_if_match "sra_prefetch_fallback_sra_SRR9984183" "$tmpdir/dry-nofallback.txt"
 

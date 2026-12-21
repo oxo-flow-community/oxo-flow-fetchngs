@@ -33,6 +33,10 @@ if argv[0] == 'stream-files-metadata':
             {'fileName': 'b.mgf', 'fileCategory': {'value': 'PEAK'}},
             {'fileName': 'c.sdrf.tsv', 'fileCategory': {'value': 'EXPERIMENTAL DESIGN'}},
         ]
+    elif os.environ.get('PRIDE_NO_SELECTED') == '1':
+        records = [
+            {'fileName': 'z.bin', 'fileCategory': {'value': 'OTHER'}},
+        ]
     else:
         records = [
             {'fileName': 'a.raw', 'fileCategory': {'value': 'RAW'}},
@@ -123,6 +127,21 @@ class PrideBranchTest(unittest.TestCase):
             files_dir = tmp / "results" / "proteomics" / "files" / "PXD000001"
             self.assertEqual(sorted(p.name for p in files_dir.iterdir()), ["a.raw", "c.sdrf.tsv"])
             self.assertEqual((files_dir / "a.raw").read_text(), "PRIDE:a.raw")
+            manifest = tmp / "results" / "proteomics" / "manifests" / "PXD000001.pride_download.tsv"
+            manifest_rows = manifest.read_text().splitlines()
+            self.assertEqual(manifest_rows[:3], [
+                "# fetchngs download manifest v1",
+                "# sample\tPXD000001",
+                "path\tbytes\tintegrity",
+            ])
+            self.assertEqual(
+                sorted(tuple(line.split("\t")) for line in manifest_rows[3:]),
+                sorted([
+                    ("proteomics/files/PXD000001/a.raw", "11", "pride-verified"),
+                    ("proteomics/files/PXD000001/c.sdrf.tsv", "16", "pride-verified"),
+                ]),
+            )
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
             downloads = T.read_calls(tmp, "pridepy")[1:]
             self.assertEqual(len(downloads), 2)
             for call in downloads:
@@ -143,7 +162,36 @@ class PrideBranchTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             files_dir = tmp / "results" / "proteomics" / "files" / "PXD000001"
             self.assertEqual(sorted(p.name for p in files_dir.iterdir()), ["a.raw", "b.mgf", "c.sdrf.tsv"])
+            manifest = tmp / "results" / "proteomics" / "manifests" / "PXD000001.pride_download.tsv"
+            self.assertEqual(
+                sorted(tuple(line.split("\t"))[0] for line in manifest.read_text().splitlines()[3:]),
+                [
+                    "proteomics/files/PXD000001/a.raw",
+                    "proteomics/files/PXD000001/b.mgf",
+                    "proteomics/files/PXD000001/c.sdrf.tsv",
+                ],
+            )
             self.assertEqual(len(T.read_calls(tmp, "pridepy")), 4)
+
+    def test_pride_empty_selection_writes_header_only_manifest(self):
+        cmds = T.debug_commands()
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            self.assertEqual(
+                T.run_rule(tmp, cmds["pride_files_metadata_pride_PXD000001"],
+                           {"PRIDE_NO_SELECTED": "1"}).returncode, 0
+            )
+            result = T.run_rule(tmp, cmds["pride_download_pride_PXD000001"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            files_dir = tmp / "results" / "proteomics" / "files" / "PXD000001"
+            self.assertTrue(files_dir.is_dir())
+            self.assertEqual(list(files_dir.iterdir()), [])
+            manifest = tmp / "results" / "proteomics" / "manifests" / "PXD000001.pride_download.tsv"
+            self.assertEqual(manifest.read_text().splitlines(), [
+                "# fetchngs download manifest v1",
+                "# sample\tPXD000001",
+                "path\tbytes\tintegrity",
+            ])
 
     def test_pride_empty_output_error_branches(self):
         cmds = T.debug_commands()
@@ -212,11 +260,17 @@ class PrideBranchTest(unittest.TestCase):
             files_dir.mkdir(parents=True, exist_ok=True)
             (files_dir / "a.raw").write_text("STALE", encoding="utf-8")
             (files_dir / "stale.raw").write_text("STALE", encoding="utf-8")
+            manifest = tmp / "results" / "proteomics" / "manifests" / "PXD000001.pride_download.tsv"
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text("STALE\n", encoding="utf-8")
             # A silent download failure (pridepy exits 0 without writing) must
-            # not pass on the stale a.raw and must clear previous files.
+            # not pass on the stale a.raw and must clear previous files and
+            # the stale completion manifest.
             result = T.run_rule(tmp, dl_cmd, {"PRIDE_NO_WRITE": "1"})
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(files_dir.exists(), "stale files_dir survived failed download")
+            self.assertFalse(manifest.exists())
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
 
             result = T.run_rule(tmp, dl_cmd)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -252,6 +306,8 @@ class PrideBranchTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("checksum mismatch", result.stderr)
             self.assertFalse(files_dir.exists())
+            self.assertFalse(manifest.exists())
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
 
             # Mutation self-test: removing the verification step makes the
             # same checksum-mismatched download look successful.
@@ -277,6 +333,217 @@ class PrideBranchTest(unittest.TestCase):
             result = T.run_rule(tmp, mutated_stale, {"PRIDE_NO_WRITE": "1"})
             self.assertNotEqual(result.returncode, 0)
             self.assertTrue((files_dir / "a.raw").is_file())
+
+    def test_pride_download_early_failure_cleanup_and_mutation(self):
+        cmds = T.debug_commands()
+        meta_cmd = cmds["pride_files_metadata_pride_PXD000001"]
+        dl_cmd = cmds["pride_download_pride_PXD000001"]
+        manifest_rel = Path("results") / "proteomics" / "manifests" / "PXD000001.pride_download.tsv"
+
+        def stale_manifest(tmp):
+            manifest = tmp / manifest_rel
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text("STALE\n", encoding="utf-8")
+            return manifest
+
+        # Failure at `mkdir -p "$parent"`: the old manifest was already
+        # removed by manifest_begin, and the unpublished temp manifest must
+        # still be cleaned up (no orphan .tmp.* and no stale manifest).
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            self.assertEqual(T.run_rule(tmp, meta_cmd).returncode, 0)
+            files_parent = tmp / "results" / "proteomics" / "files"
+            files_parent.rmdir()
+            files_parent.write_text("blocker\n", encoding="utf-8")
+            manifest = stale_manifest(tmp)
+            result = T.run_rule(tmp, dl_cmd)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(manifest.exists(), "failed run left the old manifest")
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
+            self.assertEqual(list(files_parent.parent.glob(".pride_*")), [])
+
+        # Failure at the rule's selection-list mktemp: same cleanup contract.
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            self.assertEqual(T.run_rule(tmp, meta_cmd).returncode, 0)
+            real_mktemp = shutil.which("mktemp")
+            self.assertTrue(real_mktemp)
+            body = (
+                "#!/usr/bin/env bash\n"
+                'for arg in "$@"; do\n'
+                '    case "$arg" in\n'
+                '        *"/.pride_PXD000001.files."*)\n'
+                '            echo "mktemp: injected failure" >&2\n'
+                '            exit 1\n'
+                '            ;;\n'
+                '    esac\n'
+                'done\n'
+                'exec "%s" "$@"\n' % real_mktemp
+            )
+            T.write_stub(tmp / "bin", "mktemp", body)
+            manifest = stale_manifest(tmp)
+            files_parent = tmp / "results" / "proteomics" / "files"
+            result = T.run_rule(tmp, dl_cmd)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("mktemp: injected failure", result.stderr)
+            self.assertFalse(manifest.exists(), "failed run left the old manifest")
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
+            self.assertEqual(list(files_parent.glob(".pride_*")), [])
+            self.assertEqual(list(files_parent.parent.glob(".pride_*")), [])
+
+        # Failure in path setup (`dirname` before mkdir/mktemp): same contract.
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            self.assertEqual(T.run_rule(tmp, meta_cmd).returncode, 0)
+            real_dirname = shutil.which("dirname")
+            self.assertTrue(real_dirname)
+            body = (
+                "#!/usr/bin/env bash\n"
+                'for arg in "$@"; do\n'
+                '    case "$arg" in\n'
+                '        */files/*)\n'
+                '            echo "dirname: injected failure" >&2\n'
+                '            exit 1\n'
+                '            ;;\n'
+                '    esac\n'
+                'done\n'
+                'exec "%s" "$@"\n' % real_dirname
+            )
+            T.write_stub(tmp / "bin", "dirname", body)
+            manifest = stale_manifest(tmp)
+            result = T.run_rule(tmp, dl_cmd)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("dirname: injected failure", result.stderr)
+            self.assertFalse(manifest.exists(), "failed run left the old manifest")
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
+            self.assertEqual(list((tmp / "results" / "proteomics").glob(".pride_*")), [])
+
+        # Mutation self-test: restoring the old ordering (trap installed after
+        # mktemp) leaks the temp manifest on the same mkdir failure, showing
+        # the executed assertions above catch the regression.
+        early = (
+            'manifest_begin "{output[0]}" "{sample}"\n'
+            "# Install cleanup before setup work: failures between manifest_begin (which\n"
+            "# removes the old published manifest) and the download must still remove the\n"
+            "# unpublished temp manifest (plus any list/stage paths).\n"
+            "trap cleanup_download EXIT\n"
+            "wd=$(pwd)\n"
+        )
+        old_early = (
+            'manifest_begin "{output[0]}" "{sample}"\n'
+            "wd=$(pwd)\n"
+        )
+        late = (
+            'parent=$(dirname "$files_dir")\n'
+            'mkdir -p "$parent"\n'
+            'list=$(mktemp "$parent/.pride_{sample}.files.XXXXXX")\n'
+        )
+        old_late = late + "trap cleanup_download EXIT\n"
+        mutated = T.debug_commands_mutated([
+            (early, old_early),
+            (late, old_late),
+        ])["pride_download_pride_PXD000001"]
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            self.assertEqual(T.run_rule(tmp, meta_cmd).returncode, 0)
+            files_parent = tmp / "results" / "proteomics" / "files"
+            files_parent.rmdir()
+            files_parent.write_text("blocker\n", encoding="utf-8")
+            manifest = stale_manifest(tmp)
+            result = T.run_rule(tmp, mutated)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(manifest.exists())
+            self.assertNotEqual(
+                list(manifest.parent.glob("*.tmp.*")), [],
+                "old ordering did not reproduce the leaked temp manifest",
+            )
+
+    def test_pride_download_header_write_failures_and_mutation(self):
+        cmds = T.debug_commands()
+        meta_cmd = cmds["pride_files_metadata_pride_PXD000001"]
+        dl_cmd = cmds["pride_download_pride_PXD000001"]
+        shim = r'''printf() {
+    local fmt="${1:-}"
+    local line=""
+    case "$fmt" in
+        '# fetchngs download manifest v1\n') line=1 ;;
+        '# sample\t%s\n') line=2 ;;
+        'path\tbytes\tintegrity\n') line=3 ;;
+    esac
+    if [ -n "$line" ] && { [ "${FAIL_HEADER:-}" = "$line" ] || [ "${FAIL_HEADER:-}" = "all" ]; }; then
+        if [ "${FAIL_PARTIAL:-0}" = "1" ]; then
+            builtin printf 'PARTIAL|'
+        fi
+        return 1
+    fi
+    builtin printf "$@"
+}
+'''
+        manifest_rel = (Path("results") / "proteomics" / "manifests" /
+                        "PXD000001.pride_download.tsv")
+
+        for fail_header, partial in (
+            ("1", "0"), ("2", "1"), ("3", "1"), ("all", "1"),
+        ):
+            with self.subTest(fail_header=fail_header), T.test_workdir() as tmp:
+                self.install_stub(tmp)
+                self.assertEqual(T.run_rule(tmp, meta_cmd).returncode, 0)
+                manifest = tmp / manifest_rel
+                manifest.parent.mkdir(parents=True, exist_ok=True)
+                manifest.write_text("STALE\n", encoding="utf-8")
+                result = T.run_rule(
+                    tmp, shim + dl_cmd,
+                    {"FAIL_HEADER": fail_header, "FAIL_PARTIAL": partial},
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(manifest.exists(), "header failure published a manifest")
+                self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
+                self.assertEqual(
+                    list((tmp / "results" / "proteomics").glob(".pride_*")), [])
+
+        # Mutation: restoring the old unchecked header group publishes the
+        # partial header with rc 0, so the production assertions above catch it.
+        helper = (T.ROOT / "scripts" / "download_manifest.sh").read_text(encoding="utf-8")
+        start = helper.index("    if ! {\n")
+        end_marker = "\n    fi\n}\n"
+        end = helper.index(end_marker, start) + len(end_marker)
+        old_header_bug = r'''    if ! {
+        printf '# fetchngs download manifest v1\n'
+        if [ -n "$MANIFEST_SAMPLE" ]; then
+            printf '# sample\t%s\n' "$MANIFEST_SAMPLE"
+        fi
+        printf 'path\tbytes\tintegrity\n'
+    } > "$MANIFEST_TMP"; then
+        rm -f "$MANIFEST_TMP"
+        return 1
+    fi
+}
+'''
+        mutated_helper = helper[:start] + old_header_bug + helper[end:]
+        self.assertNotEqual(mutated_helper, helper)
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            self.assertEqual(T.run_rule(tmp, meta_cmd).returncode, 0)
+            manifest = tmp / manifest_rel
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text("STALE\n", encoding="utf-8")
+            mut_helper = tmp / "mutated_download_manifest.sh"
+            mut_helper.write_text(mutated_helper, encoding="utf-8")
+            mutated_cmd = dl_cmd.replace(
+                "source scripts/download_manifest.sh",
+                "source %s" % mut_helper,
+                1,
+            )
+            self.assertNotEqual(mutated_cmd, dl_cmd)
+            result = T.run_rule(
+                tmp, shim + mutated_cmd,
+                {"FAIL_HEADER": "2", "FAIL_PARTIAL": "1"},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            lines = manifest.read_text().splitlines()
+            self.assertEqual(lines[0], "# fetchngs download manifest v1")
+            self.assertEqual(lines[1], "PARTIAL|path\tbytes\tintegrity")
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
 
     def test_pride_timeout_wrapper_policy_and_mutation(self):
         cmds = T.debug_commands()

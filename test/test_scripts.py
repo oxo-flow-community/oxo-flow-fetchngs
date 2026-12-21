@@ -8,6 +8,7 @@ their own offline `--self-test` checks, which are also exercised here.
 
 import csv
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,7 @@ SCRIPTS = os.path.join(ROOT, "scripts")
 sys.path.insert(0, SCRIPTS)
 
 import sample_names  # noqa: E402
+import sra_to_samplesheet  # noqa: E402
 
 
 RUNINFO_HEADER = [
@@ -404,6 +406,52 @@ class SamplesheetTest(unittest.TestCase):
             self.assertEqual(maps[0], '"sample","run_accession","geo_series"')
             self.assertEqual(maps[1], '"liver","SRR1","GSE1"')
 
+    def test_lookup_fields_are_collected_from_every_row(self):
+        # Regression: scanning only the first lookup row silently dropped
+        # columns that appear on later rows (or on a heterogeneous mapping).
+        # The helper returns every row's columns in canonical upstream
+        # ncbiLookupFields() order, then extras in first-seen order, and
+        # ignores reserved keys and ragged DictReader `None` keys.
+        lookup = {
+            "SRR1": {
+                "run_accession": "SRR1",
+                "sample_name": "SRR1_liver",
+                "sample_label": "liver",
+                "geo_status": "found",
+                "custom_extra": "x",
+            },
+            "SRR2": {
+                "run_accession": "SRR2",
+                "sample_name": "SRR2_liver",
+                "sample_label": "liver",
+                "ncbi_scientific_name": "Homo sapiens",
+                "geo_series": "GSE1",
+                "geo_sample": "GSM1",
+                None: ["ragged-extra"],
+            },
+        }
+        self.assertEqual(
+            sra_to_samplesheet.collect_lookup_fields(lookup),
+            ["geo_status", "geo_sample", "geo_series", "ncbi_scientific_name", "custom_extra"],
+        )
+        # An end-to-end lookup file with a later-row value still drives the
+        # samplesheet header and row values for every listed column.
+        with tempfile.TemporaryDirectory() as tmp:
+            tsv = self.make_runinfo(tmp, [run_row(), run_row(
+                id="SRX2_SRR2", run_accession="SRR2", experiment_accession="SRX2",
+            )])
+            path = os.path.join(tmp, "sample_names.tsv")
+            with open(path, "w", newline="") as fout:
+                writer = csv.writer(fout, delimiter="\t", lineterminator="\n")
+                writer.writerow(["run_accession", "sample_name", "sample_label",
+                                 "geo_status", "geo_series"])
+                writer.writerow(["SRR1", "SRR1_liver", "liver", "found", "GSE1"])
+                writer.writerow(["SRR2", "SRR2_liver", "liver", "found", "GSE2"])
+            rows, _ = self.run_samplesheet(tmp, tsv, lookup=path)
+            self.assertEqual(rows[0][-2:], ["geo_status", "geo_series"])
+            self.assertEqual(dict(zip(rows[0], rows[1]))["geo_series"], "GSE1")
+            self.assertEqual(dict(zip(rows[0], rows[2]))["geo_series"], "GSE2")
+
     def test_sample_names_with_skip_download_uses_labels_and_ena_links(self):
         with tempfile.TemporaryDirectory() as tmp:
             tsv = self.make_runinfo(tmp, [run_row()])
@@ -694,8 +742,29 @@ class InlineShellContractTest(unittest.TestCase):
     def test_metadata_rules_fail_loudly_through_set_e(self):
         with open(os.path.join(ROOT, "main.oxoflow"), encoding="utf-8") as fin:
             workflow = fin.read()
-        self.assertIn('set -eu\n# Per-sample temp file', workflow)
-        self.assertIn('set -euo pipefail', workflow)
+        # Every inline rule shell uses full strict mode (including pipefail);
+        # the old bare `set -eu` is forbidden everywhere.
+        shells = re.findall(r'shell = """\n(.*?)"""', workflow, re.DOTALL)
+        self.assertTrue(shells)
+        for shell in shells:
+            self.assertTrue(
+                shell.startswith("set -euo pipefail\n"),
+                "inline rule shell lacks `set -euo pipefail`: %r" % shell[:100],
+            )
+        self.assertNotIn("set -eu\n", workflow)
+        for name in sorted(os.listdir(SCRIPTS)):
+            if not name.endswith(".sh"):
+                continue
+            with open(os.path.join(SCRIPTS, name), encoding="utf-8") as fin:
+                script = fin.read()
+            self.assertNotIn("set -eu\n", script, name)
+            if name in (
+                "sra_prefetch_runs.sh",
+                "sra_fastq_sratools_runs.sh",
+                "sra_fastq_ftp_aspera_runs.sh",
+            ):
+                self.assertTrue(script.splitlines()[0].startswith("#!"), name)
+                self.assertIn("\nset -euo pipefail\n", script, name)
         self.assertIn('timeout --signal=TERM --kill-after=30s {config.pride_timeout_seconds}s', workflow)
         self.assertIn('pridepy stream-files-metadata', workflow)
         self.assertIn('pridepy download-file-by-name', workflow)
@@ -812,6 +881,7 @@ class ShellHelpersTest(unittest.TestCase):
                 fout.write("SRR1\tSRR1_liver\tliver\n")
                 fout.write("SRR10\tSRR10_other\tother\n")
             command = (
+                'set -euo pipefail; '
                 'source scripts/sample_name_prefix.sh; '
                 'sample_name_prefix SRR1 SRX1_SRR1 "' + mapping + '"'
             )
@@ -819,8 +889,21 @@ class ShellHelpersTest(unittest.TestCase):
                 ["bash", "-c", command], cwd=ROOT, capture_output=True, text=True, check=True
             )
             self.assertEqual(result.stdout.strip(), "SRR1_liver")
+            # A run absent from the mapping must fall back, not abort under
+            # `set -euo pipefail` (grep exits 1 on no match).
+            command = (
+                'set -euo pipefail; source scripts/sample_name_prefix.sh; '
+                'sample_name_prefix SERR_NOT_IN_MAP SRX1_SRR1 "' + mapping + '"'
+            )
+            result = subprocess.run(
+                ["bash", "-c", command], cwd=ROOT, capture_output=True, text=True, check=True
+            )
+            self.assertEqual(result.stdout.strip(), "SRX1_SRR1")
             # No mapping (--sample_names unset): keep the meta.id prefix
-            command = 'source scripts/sample_name_prefix.sh; sample_name_prefix SRR1 SRX1_SRR1 ""'
+            command = (
+                'set -euo pipefail; source scripts/sample_name_prefix.sh; '
+                'sample_name_prefix SRR1 SRX1_SRR1 ""'
+            )
             result = subprocess.run(
                 ["bash", "-c", command], cwd=ROOT, capture_output=True, text=True, check=True
             )
@@ -837,6 +920,7 @@ class ShellHelpersTest(unittest.TestCase):
 
     def test_field_of_treats_absent_columns_as_empty(self):
         command = (
+            'set -euo pipefail; '
             'header=$(printf "id\\tfastq_1\\tsingle_end"); '
             'source scripts/runinfo_columns.sh; '
             'c=$(col_of fastq_aspera); '
@@ -905,10 +989,13 @@ class ShellHelpersTest(unittest.TestCase):
                 PATH=bin_dir + os.pathsep + os.environ["PATH"],
                 RECORD=record,
             )
+            manifest = os.path.join(tmp, "results", "ngs", "manifests", "SRX1.sra_fastq_sratools_runs.tsv")
             result = subprocess.run(
                 [
                     "bash",
                     os.path.join(SCRIPTS, "sra_fastq_sratools_runs.sh"),
+                    "--manifest",
+                    rel(manifest),
                     rel(tsv),
                     rel(os.path.dirname(sra_run)),
                     rel(os.path.join(tmp, "results", "ngs", "fastq")),
@@ -933,6 +1020,23 @@ class ShellHelpersTest(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(fastq_dir, "SRX1_SRR1.fastq_1.fastq.gz")))
             self.assertFalse(os.path.exists(os.path.join(fastq_dir, "stale.fastq.gz")))
             self.assertFalse(os.path.exists(stale_dir))
+            with open(manifest, encoding="utf-8") as fin:
+                rows = fin.read().splitlines()
+            self.assertEqual(rows[0], "# fetchngs download manifest v1")
+            self.assertEqual(rows[1], "# sample\tSRX1")
+            self.assertEqual(rows[2], "path\tbytes\tintegrity")
+            data = [line.split("\t") for line in rows[3:]]
+            self.assertEqual(
+                data,
+                [
+                    ["ngs/fastq/SRX1_SRR1_1.fastq.gz", "1", "size"],
+                    ["ngs/fastq/SRX1_SRR1_2.fastq.gz", "1", "size"],
+                ],
+            )
+            self.assertEqual(
+                [p.name for p in os.listdir(os.path.join(tmp, "results", "ngs", "manifests")) if ".tmp." in p],
+                [],
+            )
 
     def test_ftp_fallback_script_handles_missing_fastq_aspera(self):
         md5_x = "9dd4e461268c8034f5c8564e155c67a6"
@@ -967,10 +1071,13 @@ class ShellHelpersTest(unittest.TestCase):
                 )
             os.chmod(stub, 0o755)
             env = dict(os.environ, PATH=bin_dir + os.pathsep + os.environ["PATH"])
+            manifest = os.path.join(out_dir, "ngs", "manifests", "SRX1.sra_fastq_ftp_aspera_fallback.tsv")
             result = subprocess.run(
                 [
                     "bash",
                     os.path.join(SCRIPTS, "sra_fastq_ftp_aspera_runs.sh"),
+                    "--manifest",
+                    manifest,
                     tsv,
                     out_dir,
                 ],
@@ -984,6 +1091,17 @@ class ShellHelpersTest(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(fastq_dir, "SRX1_SRR1_1.fastq.gz")))
             self.assertTrue(os.path.isfile(os.path.join(fastq_dir, "SRX1_SRR1_2.fastq.gz")))
             self.assertTrue(os.path.isfile(os.path.join(fastq_dir, "md5", "SRX1_SRR1_1.fastq.gz.md5")))
+            with open(manifest, encoding="utf-8") as fin:
+                rows = fin.read().splitlines()
+            self.assertEqual(rows[0], "# fetchngs download manifest v1")
+            self.assertEqual(rows[1], "path\tbytes\tintegrity")
+            self.assertEqual(
+                [line.split("\t") for line in rows[2:]],
+                [
+                    ["ngs/fastq/SRX1_SRR1_1.fastq.gz", "1", "md5:" + md5_x],
+                    ["ngs/fastq/SRX1_SRR1_2.fastq.gz", "1", "md5:" + md5_x],
+                ],
+            )
 
     def test_ncbi_settings_creates_one_file(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1218,7 +1336,9 @@ class PrideVerifyTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
 
             # A bit-flipped deflate payload after a valid gzip header raises
-            # zlib.error; it must map to the explicit fail-closed diagnostic.
+            # zlib.error; it must map to the explicit fail-closed diagnostic
+            # even when the compressed on-disk size equals the metadata value
+            # (equal-size gzip files are still streamed to EOF, never skipped).
             corrupt_payload = bytearray(valid_gz)
             corrupt_payload[12] ^= 0xFF
             with open(gz_path, "wb") as fout:
@@ -1229,6 +1349,18 @@ class PrideVerifyTest(unittest.TestCase):
             result = self.run_script(meta, list_path, stage)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("cannot decompress gzip", result.stderr)
+
+            # Truncated and trailing-garbage equal-size gzip streams also fail
+            # closed (the manifest/verify step always reads the full stream).
+            for corrupt_equal_size in (valid_gz[:-8], valid_gz + b"GARBAGE"):
+                with open(gz_path, "wb") as fout:
+                    fout.write(corrupt_equal_size)
+                records[0]["fileSizeBytes"] = len(corrupt_equal_size)
+                with open(meta, "w", encoding="utf-8") as fout:
+                    json.dump(records, fout)
+                result = self.run_script(meta, list_path, stage)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("cannot decompress gzip", result.stderr)
 
             # Decompression stops early when the stream already exceeds the
             # metadata byte count instead of reading an unbounded stream.

@@ -322,7 +322,7 @@ depends_on = ["check_ids"]
 output = ["{config.out_dir}/ngs/metadata/{sample}.runinfo.tsv"]
 when = 'wildcard.group == "sra"'
 shell = """
-set -eu
+set -euo pipefail
 # Per-sample temp file: the shared workdir is used by concurrent rules, and
 # a fixed `id.txt` let parallel id rules clobber each other
 # (live: all three runinfo tsvs held the same id's row).
@@ -439,7 +439,7 @@ output = [
 ]
 when = 'config.sample_names != "" && wc_lines(".fetchngs/sra_ids.txt") > 0'
 shell = """
-set -eu
+set -euo pipefail
 ids=$(cat "{input}")
 runinfo=()
 for id in $ids; do
@@ -471,20 +471,27 @@ conda = "envs/python313.yaml"
 # validated against the ENA md5 sum. wget flags, ordering and file naming are
 # byte-identical to the upstream process.
 #
-# No outputs are declared on purpose: the produced file set (single- vs
-# paired-end, per-run names) is data-dependent, so it cannot be expressed as
-# exact output patterns; the md5sum verification inside the command is the
-# correctness gate (as upstream).
+# The produced file set (single- vs paired-end, per-run names) is
+# data-dependent, so exact FastQ paths cannot be declared rule outputs. The
+# declared output is instead the per-instance completion manifest
+# (ngs/manifests/<sample>.sra_fastq_ftp.tsv, written atomically after every
+# verified file): the engine can skip an unchanged sample instead of
+# re-executing and re-md5ing every FastQ, while --rerun still re-verifies and
+# repairs corrupt/missing files. The md5sum verification inside the command
+# stays the correctness gate (as upstream).
 # ---------------------------------------------------------------------------
 [[rules]]
 name = "sra_fastq_ftp"
 description = "Download FastQ files for each run via FTP and verify ENA md5 sums"
 input = ["{config.out_dir}/ngs/metadata/{sample}.runinfo_owned.tsv"]
-output = []
+output = ["{config.out_dir}/ngs/manifests/{sample}.sra_fastq_ftp.tsv"]
 depends_on = ["sra_sample_names"]
 when = 'wildcard.group == "sra" && !config.skip_download && config.download_method == "ftp"'
 shell = """
-set -eu
+set -euo pipefail
+source scripts/download_manifest.sh
+manifest_begin "{output[0]}" "{sample}"
+trap manifest_cleanup EXIT
 tsv="{input}"
 fastq_dir="{config.out_dir}/ngs/fastq"
 md5_dir="$fastq_dir/md5"
@@ -525,7 +532,8 @@ tail -n +2 "$tsv" | while read -r line; do
         out="$2"
         expected="$3"
         base=$(basename "$out")
-        if [ -f "$out" ] && printf '%s  %s\n' "$expected" "$base" | (cd "$fastq_dir" && md5sum -c - > /dev/null 2>&1); then
+        if [ -s "$out" ] && printf '%s  %s\n' "$expected" "$base" | (cd "$fastq_dir" && md5sum -c - > /dev/null 2>&1); then
+            manifest_add_file "ngs/fastq/$base" "$out" "md5:$expected"
             return 0
         fi
         rm -f "$out"
@@ -539,6 +547,7 @@ tail -n +2 "$tsv" | while read -r line; do
         mv "$stage_file" "$out" || { cleanup_fetch; exit 1; }
         cp "$stage_dir/${base}.md5" "$md5_dir/${base}.md5" || { cleanup_fetch; exit 1; }
         cleanup_fetch
+        manifest_add_file "ngs/fastq/$base" "$out" "md5:$expected"
     }
     se=$(field_of "$line" "$c_se")
     if [ "$se" = "true" ]; then
@@ -550,6 +559,8 @@ tail -n +2 "$tsv" | while read -r line; do
         fetch_verified "$fq2" "$fastq_dir/${prefix}_2.fastq.gz" "$md52"
     fi
 done
+manifest_finish
+trap - EXIT
 """
 retries = 2
 
@@ -586,11 +597,14 @@ conda = "envs/gzip-wget.yaml"
 name = "sra_prefetch"
 description = "Prefetch SRA records with sra-tools and validate them with vdb-validate"
 input = ["{config.out_dir}/ngs/metadata/{sample}.runinfo_owned.tsv"]
-output = []
+output = ["{config.out_dir}/ngs/manifests/{sample}.sra_prefetch.tsv"]
 depends_on = ["sra_sample_names"]
 when = 'wildcard.group == "sra" && !config.skip_download && config.download_method == "sratools" && config.dbgap_key == ""'
 shell = """
-set -eu
+set -euo pipefail
+source scripts/download_manifest.sh
+manifest_begin "{output[0]}" "{sample}"
+trap manifest_cleanup EXIT
 tsv="{input}"
 sra_dir="{config.out_dir}/ngs/sra/{sample}"
 mkdir -p "$sra_dir"
@@ -634,6 +648,7 @@ tail -n +2 "$tsv" | while read -r line; do
         # check file integrity using vdb-validate or (when archive contains
         # no checksums) md5sum (upstream retry_with_backoff.sh; sra-tools
         # 3.2.1 prefetch writes a per-run directory)
+        integrity="vdb-validate"
         vdb-validate "$run" > vdb-validate_result.txt 2>&1 || exit 1
         if grep -q "checksums missing" vdb-validate_result.txt; then
             VALID_MD5SUMS=$(curl --silent --fail --location --retry 3 --retry-delay 60 "https://locate.ncbi.nlm.nih.gov/sdl/2/retrieve?filetype=run&acc=$run")
@@ -642,9 +657,15 @@ tail -n +2 "$tsv" | while read -r line; do
                 echo "MD5 sum check failed" 1>&2
                 exit 1
             fi
+            integrity="vdb-validate+md5"
         fi
+        # manifest_add resolves MANIFEST_TMP to an absolute path and works
+        # from this subshell (cwd is the prefetch directory).
+        manifest_add "ngs/sra/{sample}/$run" "-" "$integrity"
     )
 done
+manifest_finish
+trap - EXIT
 """
 retries = 2
 
@@ -671,18 +692,21 @@ conda = "envs/sra-tools-curl.yaml"
 # ngs/fastq/ and the samplesheet references the actual per-branch file names
 # (see sra_to_samplesheet). fasterq-dump runs in a per-run temp dir so
 # concurrent rule instances in the shared workdir cannot cross-talk.
-# Same no-outputs convention as sra_fastq_ftp: the produced file set is
-# data-dependent.
+# Same completion-manifest output convention as sra_fastq_ftp (the produced
+# file set is data-dependent; the manifest lists the actual .fastq.gz files).
 # ---------------------------------------------------------------------------
 [[rules]]
 name = "sra_fastq_sratools"
 description = "Convert prefetched SRA records to compressed FastQ with fasterq-dump and pigz"
 input = ["{config.out_dir}/ngs/metadata/{sample}.runinfo_owned.tsv"]
-output = []
+output = ["{config.out_dir}/ngs/manifests/{sample}.sra_fastq_sratools.tsv"]
 depends_on = ["sra_prefetch", "sra_sample_names"]
 when = 'wildcard.group == "sra" && !config.skip_download && config.download_method == "sratools" && config.dbgap_key == ""'
 shell = """
-set -eu
+set -euo pipefail
+source scripts/download_manifest.sh
+manifest_begin "{output[0]}" "{sample}"
+trap manifest_cleanup EXIT
 tsv="{input}"
 sra_dir="{config.out_dir}/ngs/sra/{sample}"
 fastq_dir="{config.out_dir}/ngs/fastq"
@@ -745,10 +769,21 @@ tail -n +2 "$tsv" | while read -r line; do
             mv "$outfile" "$prefix" || echo 'No third file'
         fi
         pigz --no-name --processes 2 ./*.fastq
-        mv ./*.fastq.gz "$fastq_dir/"
+        moved=0
+        for f in ./*.fastq.gz; do
+            [ -f "$f" ] || continue
+            base=${f#./}
+            [ -s "$f" ] || { echo "ERROR: fasterq-dump/pigz produced an empty $base for $run" >&2; exit 1; }
+            mv "$f" "$fastq_dir/$base"
+            manifest_add_file "ngs/fastq/$base" "$fastq_dir/$base" size
+            moved=$((moved + 1))
+        done
+        [ "$moved" -gt 0 ] || { echo "ERROR: fasterq-dump/pigz produced no .fastq.gz for $run" >&2; exit 1; }
     )
     rm -rf "$d"
 done
+manifest_finish
+trap - EXIT
 """
 retries = 2
 
@@ -779,19 +814,24 @@ conda = "envs/sra-tools-pigz.yaml"
 # sra_prefetch_fallback / sra_fastq_sratools_fallback rules carry that triage
 # unconditionally for this method. --sample_names is rejected upstream (and
 # by sra_sample_names) because fastq-dl names files by run accession.
-# No outputs declared on purpose (data-dependent file set, same convention as
-# the other download rules); the fastq-dl tool's own checksum verification is
-# the integrity gate — upstream adds no md5sum pass for this branch.
+# The declared output is the per-instance completion manifest
+# (ngs/manifests/<sample>.sra_fastq_fastqdl.tsv, listing the produced FastQ
+# and staged run-info/mergers tables); the fastq-dl tool's own checksum
+# verification is the integrity gate — upstream adds no md5sum pass for this
+# branch.
 # ---------------------------------------------------------------------------
 [[rules]]
 name = "sra_fastq_fastqdl"
 description = "Download FastQ files per run with fastq-dl from the ENA mirrors and stage the run-info/mergers tables"
 input = ["{config.out_dir}/ngs/metadata/{sample}.runinfo_owned.tsv"]
-output = []
+output = ["{config.out_dir}/ngs/manifests/{sample}.sra_fastq_fastqdl.tsv"]
 depends_on = ["sra_sample_names"]
 when = 'wildcard.group == "sra" && !config.skip_download && config.download_method == "fastq-dl"'
 shell = """
-set -eu
+set -euo pipefail
+source scripts/download_manifest.sh
+manifest_begin "{output[0]}" "{sample}"
+trap manifest_cleanup EXIT
 tsv="{input}"
 fastq_dir="{config.out_dir}/ngs/fastq"
 meta_dir="{config.out_dir}/ngs/metadata"
@@ -844,14 +884,39 @@ tail -n +2 "$tsv" | while read -r line; do
             --accession ${run} \\
             --cpus 2 \\
             --outdir .
-        mv ./*.fastq.gz "$fastq_dir/"
-        mv ${run_id}-run-info.tsv "$meta_dir/"
-        if [ -f ${run_id}-run-mergers.tsv ]; then
-            mv ${run_id}-run-mergers.tsv "$meta_dir/"
+        moved=0
+        for f in ./*.fastq.gz; do
+            [ -f "$f" ] || continue
+            base=${f#./}
+            [ -s "$f" ] || { echo "ERROR: fastq-dl produced an empty $base for $run" >&2; exit 1; }
+            mv "$f" "$fastq_dir/$base"
+            manifest_add_file "ngs/fastq/$base" "$fastq_dir/$base" size
+            moved=$((moved + 1))
+        done
+        [ "$moved" -gt 0 ] || { echo "ERROR: fastq-dl produced no .fastq.gz files for $run" >&2; exit 1; }
+        if [ ! -f "${run_id}-run-info.tsv" ]; then
+            echo "ERROR: fastq-dl did not produce ${run_id}-run-info.tsv for $run" >&2
+            exit 1
+        fi
+        if [ ! -s "${run_id}-run-info.tsv" ]; then
+            echo "ERROR: fastq-dl produced an empty ${run_id}-run-info.tsv for $run" >&2
+            exit 1
+        fi
+        mv "${run_id}-run-info.tsv" "$meta_dir/"
+        manifest_add_file "ngs/metadata/${run_id}-run-info.tsv" "$meta_dir/${run_id}-run-info.tsv" size
+        if [ -f "${run_id}-run-mergers.tsv" ]; then
+            if [ ! -s "${run_id}-run-mergers.tsv" ]; then
+                echo "ERROR: fastq-dl produced an empty ${run_id}-run-mergers.tsv for $run" >&2
+                exit 1
+            fi
+            mv "${run_id}-run-mergers.tsv" "$meta_dir/"
+            manifest_add_file "ngs/metadata/${run_id}-run-mergers.tsv" "$meta_dir/${run_id}-run-mergers.tsv" size
         fi
     )
     rm -rf "$d"
 done
+manifest_finish
+trap - EXIT
 """
 # Upstream FASTQDL carries no error_retry label; the base config retries
 # once on infrastructure exit statuses -> port-side equivalent retries = 1.
@@ -884,18 +949,19 @@ conda = "envs/fastq-dl.yaml"
 # sra_fastq_ftp_aspera_fallback. Like upstream (which passes params.dbgap_key
 # to the sratools subworkflow for every method), a configured dbGaP
 # certificate flows into the triage too — the public path (empty dbgap_key)
-# is unchanged. Same no-outputs convention as the sratools-method branch:
-# intermediates land in results/ngs/sra/{sample}/, the produced fastq set is
-# data-dependent.
+# is unchanged. Same completion-manifest output convention as the
+# sratools-method branch: intermediates land in results/ngs/sra/{sample}/,
+# the produced fastq set is data-dependent, and the per-instance manifest
+# (ngs/manifests/<sample>.<rule>.tsv) is the declared output.
 # ---------------------------------------------------------------------------
 [[rules]]
 name = "sra_prefetch_fallback"
 description = "Prefetch SRA records for runs without FTP/fasp links (upstream per-run sratools fallback) and validate them with vdb-validate"
 input = ["{config.out_dir}/ngs/metadata/{sample}.runinfo_owned.tsv"]
-output = []
+output = ["{config.out_dir}/ngs/manifests/{sample}.sra_prefetch_fallback.tsv"]
 depends_on = ["sra_sample_names"]
 when = 'wildcard.group == "sra" && !config.skip_download && (((config.download_method == "ftp" || config.download_method == "aspera") && config.sra_tools_fallback) || config.download_method == "fastq-dl")'
-shell = "bash scripts/sra_prefetch_runs.sh --fallback \"{input}\" \"{config.out_dir}/ngs/sra/{sample}\" \"{config.dbgap_key}\""
+shell = "bash scripts/sra_prefetch_runs.sh --fallback --manifest \"{output[0]}\" \"{input}\" \"{config.out_dir}/ngs/sra/{sample}\" \"{config.dbgap_key}\""
 retries = 2
 
 [rules.resources]
@@ -910,10 +976,10 @@ conda = "envs/sra-tools-curl.yaml"
 name = "sra_fastq_sratools_fallback"
 description = "Convert prefetched SRA records of fallback runs to compressed FastQ with fasterq-dump and pigz"
 input = ["{config.out_dir}/ngs/metadata/{sample}.runinfo_owned.tsv"]
-output = []
+output = ["{config.out_dir}/ngs/manifests/{sample}.sra_fastq_sratools_fallback.tsv"]
 depends_on = ["sra_prefetch_fallback", "sra_sample_names"]
 when = 'wildcard.group == "sra" && !config.skip_download && (((config.download_method == "ftp" || config.download_method == "aspera") && config.sra_tools_fallback) || config.download_method == "fastq-dl")'
-shell = "bash scripts/sra_fastq_sratools_runs.sh --fallback \"{input}\" \"{config.out_dir}/ngs/sra/{sample}\" \"{config.out_dir}/ngs/fastq\" \"{config.dbgap_key}\" \"{config.out_dir}/ngs/metadata/sample_names.tsv\""
+shell = "bash scripts/sra_fastq_sratools_runs.sh --fallback --manifest \"{output[0]}\" \"{input}\" \"{config.out_dir}/ngs/sra/{sample}\" \"{config.out_dir}/ngs/fastq\" \"{config.dbgap_key}\" \"{config.out_dir}/ngs/metadata/sample_names.tsv\""
 retries = 2
 
 [rules.resources]
@@ -940,10 +1006,10 @@ conda = "envs/sra-tools-pigz.yaml"
 name = "sra_prefetch_dbgap"
 description = "Prefetch SRA records with a dbGaP authorized-access certificate and validate them with vdb-validate"
 input = ["{config.out_dir}/ngs/metadata/{sample}.runinfo_owned.tsv"]
-output = []
+output = ["{config.out_dir}/ngs/manifests/{sample}.sra_prefetch_dbgap.tsv"]
 depends_on = ["sra_sample_names"]
 when = 'wildcard.group == "sra" && !config.skip_download && config.download_method == "sratools" && config.dbgap_key != ""'
-shell = "bash scripts/sra_prefetch_runs.sh \"{input}\" \"{config.out_dir}/ngs/sra/{sample}\" \"{config.dbgap_key}\""
+shell = "bash scripts/sra_prefetch_runs.sh --manifest \"{output[0]}\" \"{input}\" \"{config.out_dir}/ngs/sra/{sample}\" \"{config.dbgap_key}\""
 retries = 2
 
 [rules.resources]
@@ -958,10 +1024,10 @@ conda = "envs/sra-tools-curl.yaml"
 name = "sra_fastq_sratools_dbgap"
 description = "Convert prefetched SRA records to compressed FastQ with fasterq-dump and pigz, using a dbGaP authorized-access certificate"
 input = ["{config.out_dir}/ngs/metadata/{sample}.runinfo_owned.tsv"]
-output = []
+output = ["{config.out_dir}/ngs/manifests/{sample}.sra_fastq_sratools_dbgap.tsv"]
 depends_on = ["sra_prefetch_dbgap", "sra_sample_names"]
 when = 'wildcard.group == "sra" && !config.skip_download && config.download_method == "sratools" && config.dbgap_key != ""'
-shell = "bash scripts/sra_fastq_sratools_runs.sh \"{input}\" \"{config.out_dir}/ngs/sra/{sample}\" \"{config.out_dir}/ngs/fastq\" \"{config.dbgap_key}\" \"{config.out_dir}/ngs/metadata/sample_names.tsv\""
+shell = "bash scripts/sra_fastq_sratools_runs.sh --manifest \"{output[0]}\" \"{input}\" \"{config.out_dir}/ngs/sra/{sample}\" \"{config.out_dir}/ngs/fastq\" \"{config.dbgap_key}\" \"{config.out_dir}/ngs/metadata/sample_names.tsv\""
 retries = 2
 
 [rules.resources]
@@ -997,11 +1063,15 @@ conda = "envs/sra-tools-pigz.yaml"
 name = "sra_fastq_aspera"
 description = "Download FastQ files for each run via ENA fasp links with Aspera CLI and verify ENA md5 sums"
 input = ["{config.out_dir}/ngs/metadata/{sample}.runinfo_owned.tsv"]
-output = []
+output = ["{config.out_dir}/ngs/manifests/{sample}.sra_fastq_aspera.tsv"]
 depends_on = ["sra_sample_names"]
 when = 'wildcard.group == "sra" && !config.skip_download && config.download_method == "aspera"'
 shell = """
-set -eu
+set -euo pipefail
+# Remove a previous completion manifest before any work: a failed SDK
+# bootstrap or download must never leave the old manifest looking current.
+manifest_path="{output[0]}"
+rm -f "$manifest_path"
 
 # Upstream ASPERA_CLI 2.0.0 script header: the 4.28.0 package does not ship
 # ascp; download it at runtime (idempotent) and locate the binary. The RSA
@@ -1042,6 +1112,10 @@ ASCP=$(find "${HOME}/.aspera/sdk" -name ascp -type f -print -quit)
 BYPASS_KEY="$(dirname "$ASCP")/aspera_bypass_rsa.pem"
 [ -f "$BYPASS_KEY" ] || { echo "Bypass key not found: $BYPASS_KEY" >&2; exit 1; }
 
+source scripts/download_manifest.sh
+manifest_begin "$manifest_path" "{sample}"
+trap manifest_cleanup EXIT
+
 tsv="{input}"
 fastq_dir="{config.out_dir}/ngs/fastq"
 md5_dir="$fastq_dir/md5"
@@ -1079,15 +1153,18 @@ tail -n +2 "$tsv" | while read -r line; do
         out="$2"
         expected="$3"
         base=$(basename "$out")
-        if [ -f "$out" ] && printf '%s  %s\\n' "$expected" "$base" | (cd "$fastq_dir" && md5sum -c - > /dev/null 2>&1); then
+        if [ -s "$out" ] && printf '%s  %s\\n' "$expected" "$base" | (cd "$fastq_dir" && md5sum -c - > /dev/null 2>&1); then
+            manifest_add_file "ngs/fastq/$base" "$out" "md5:$expected"
             return 0
         fi
         rm -f "$out"
         # Upstream invokes the runtime-installed client with the RSA bypass
         # key (upstream script: `"$ASCP" ${args} -i "$BYPASS_KEY" ...`)
         "$ASCP" -QT -l 300m -P33001 -i "$BYPASS_KEY" "era-fasp@$url" "$out" || exit 1
+        [ -s "$out" ] || { echo "ERROR: ascp produced no/empty output for $base" >&2; rm -f "$out"; exit 1; }
         printf '%s  %s\\n' "$expected" "$base" > "$md5_dir/${base}.md5"
         (cd "$fastq_dir" && md5sum -c "md5/${base}.md5") || exit 1
+        manifest_add_file "ngs/fastq/$base" "$out" "md5:$expected"
     }
     fasp1=$(field_of "$line" "$c_fasp" | cut -d';' -f1)
     fasp2=$(field_of "$line" "$c_fasp" | cut -d';' -f2)
@@ -1100,6 +1177,8 @@ tail -n +2 "$tsv" | while read -r line; do
         fetch_verified "$fasp2" "$fastq_dir/${prefix}_2.fastq.gz" "$md52"
     fi
 done
+manifest_finish
+trap - EXIT
 """
 retries = 2
 
@@ -1121,19 +1200,19 @@ conda = "envs/aspera-cli.yaml"
 # With download_method = 'aspera', runs that have an FTP link (fastq_1) but
 # no fasp link (fastq_aspera) are sent to the FTP process per run. Ported as
 # a when-gated branch (same toggle as the sra-tools fallback), on by default
-# via sra_tools_fallback = true (set false to opt out). Same no-outputs
-# convention as
-# sra_fastq_ftp / sra_fastq_aspera: the produced file set is data-dependent;
-# the md5sum verification inside the command is the correctness gate.
+# via sra_tools_fallback = true (set false to opt out). Same
+# completion-manifest output convention as sra_fastq_ftp / sra_fastq_aspera:
+# the produced file set is data-dependent; the md5sum verification inside
+# the command is the correctness gate.
 # ---------------------------------------------------------------------------
 [[rules]]
 name = "sra_fastq_ftp_aspera_fallback"
 description = "Download via FTP the runs without a fasp link (upstream per-run ftp fallback under download_method = 'aspera') and verify ENA md5 sums"
 input = ["{config.out_dir}/ngs/metadata/{sample}.runinfo_owned.tsv"]
-output = []
+output = ["{config.out_dir}/ngs/manifests/{sample}.sra_fastq_ftp_aspera_fallback.tsv"]
 depends_on = ["sra_sample_names"]
 when = 'wildcard.group == "sra" && !config.skip_download && config.download_method == "aspera" && config.sra_tools_fallback'
-shell = "bash scripts/sra_fastq_ftp_aspera_runs.sh \"{input}\" \"{config.out_dir}\" \"{config.out_dir}/ngs/metadata/sample_names.tsv\""
+shell = "bash scripts/sra_fastq_ftp_aspera_runs.sh --manifest \"{output[0]}\" \"{input}\" \"{config.out_dir}\" \"{config.out_dir}/ngs/metadata/sample_names.tsv\""
 retries = 2
 
 [rules.resources]
@@ -1367,12 +1446,25 @@ conda = "envs/pridepy.yaml"
 name = "pride_download"
 description = "Download the selected category files of a PRIDE project via FTP with pridepy"
 input = ["{config.out_dir}/proteomics/metadata/{sample}.files.json"]
-output = []
+output = ["{config.out_dir}/proteomics/manifests/{sample}.pride_download.tsv"]
 depends_on = ["pride_files_metadata"]
 when = 'wildcard.group == "pride" && !config.skip_download'
 target = true
 shell = """
 set -euo pipefail
+source scripts/download_manifest.sh
+list=""
+stage=""
+cleanup_download() {
+    if [ -n "$list" ]; then rm -f "$list"; fi
+    if [ -n "$stage" ]; then rm -rf "$stage"; fi
+    manifest_cleanup
+}
+manifest_begin "{output[0]}" "{sample}"
+# Install cleanup before setup work: failures between manifest_begin (which
+# removes the old published manifest) and the download must still remove the
+# unpublished temp manifest (plus any list/stage paths).
+trap cleanup_download EXIT
 wd=$(pwd)
 json="{input}"
 case "$json" in
@@ -1388,9 +1480,6 @@ files_dir="$outdir/proteomics/files/{sample}"
 parent=$(dirname "$files_dir")
 mkdir -p "$parent"
 list=$(mktemp "$parent/.pride_{sample}.files.XXXXXX")
-stage=""
-cleanup_download() { rm -f "$list"; if [ -n "$stage" ]; then rm -rf "$stage"; fi; }
-trap cleanup_download EXIT
 
 # Clear stale project files before selecting/downloading: a failed run or a
 # changed project file list must never leave previous files looking valid.
@@ -1414,9 +1503,14 @@ if [ -s "$list" ]; then
     python scripts/pride_verify_files.py "$json" "$list" "$stage"
     mv "$stage" "$files_dir"
     stage=""
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        manifest_add_file "proteomics/files/{sample}/$file" "$files_dir/$file" "pride-verified"
+    done < "$list"
 else
     mkdir -p "$files_dir"
 fi
+manifest_finish
 """
 retries = 2
 retry_delay = "10s"

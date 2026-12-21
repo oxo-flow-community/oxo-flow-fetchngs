@@ -12,7 +12,10 @@ sample_name_prefix() {
     local mapping="${3:-}"
     local name=""
     if [ -n "$mapping" ] && [ -s "$mapping" ]; then
-        name=$(grep -F "$(printf '%s\t' "$run")" "$mapping" 2>/dev/null | head -n 1 | cut -f2)
+        # A run absent from the mapping is the normal fallback branch, not an
+        # error: under `set -o pipefail` grep's no-match status must not abort
+        # the caller (the mapping may also be missing).
+        name=$(grep -F "$(printf '%s\t' "$run")" "$mapping" 2>/dev/null | head -n 1 | cut -f2) || name=""
     fi
     printf '%s\n' "${name:-$fallback}"
 }

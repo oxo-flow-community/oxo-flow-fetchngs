@@ -9,7 +9,10 @@
 # contract, so new branches live here instead (same pattern as
 # sra_prefetch_runs.sh / sra_fastq_sratools_runs.sh).
 #
-# Usage: sra_fastq_ftp_aspera_runs.sh <runinfo_ftp.tsv> <out_dir> [sample_names_map]
+# Usage: sra_fastq_ftp_aspera_runs.sh --manifest <manifest.tsv> \
+#        <runinfo_ftp.tsv> <out_dir> [sample_names_map]
+#   --manifest  completion manifest path (declared rule output; see
+#               scripts/download_manifest.sh) — required
 # Processes exactly the rows upstream's `branch` sends to the FTP arm when
 # download_method = 'aspera': runs that have an FTP link (fastq_1) but NO
 # fasp link (fastq_aspera). The runinfo tsv is partitioned with the sibling
@@ -17,11 +20,33 @@
 # sra_fastq_aspera, rows with neither link are prefetched by
 # sra_prefetch_fallback / sra_fastq_sratools_fallback — every run is
 # downloaded exactly once, by whichever branch upstream's `branch` would pick.
-set -eu
+set -euo pipefail
 
+manifest=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --manifest)
+            manifest="${2:?manifest path required}"
+            shift 2
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
 tsv="${1:?runinfo tsv required}"
 out_dir="${2:?out dir required}"
 name_map="${3:-}"
+[ -n "$manifest" ] || { echo "ERROR: --manifest is required" >&2; exit 2; }
+
+source scripts/download_manifest.sh
+manifest_begin "$manifest"
+trap manifest_cleanup EXIT
+
 fastq_dir="$out_dir/ngs/fastq"
 md5_dir="$fastq_dir/md5"
 mkdir -p "$fastq_dir" "$md5_dir"
@@ -66,7 +91,8 @@ tail -n +2 "$tsv" | while read -r line; do
         out="$2"
         expected="$3"
         base=$(basename "$out")
-        if [ -f "$out" ] && printf '%s  %s\n' "$expected" "$base" | (cd "$fastq_dir" && md5sum -c - > /dev/null 2>&1); then
+        if [ -s "$out" ] && printf '%s  %s\n' "$expected" "$base" | (cd "$fastq_dir" && md5sum -c - > /dev/null 2>&1); then
+            manifest_add_file "ngs/fastq/$base" "$out" "md5:$expected"
             return 0
         fi
         rm -f "$out"
@@ -80,6 +106,7 @@ tail -n +2 "$tsv" | while read -r line; do
         mv "$stage_file" "$out" || { cleanup_fetch; exit 1; }
         cp "$stage_dir/${base}.md5" "$md5_dir/${base}.md5" || { cleanup_fetch; exit 1; }
         cleanup_fetch
+        manifest_add_file "ngs/fastq/$base" "$out" "md5:$expected"
     }
     se=$(printf '%s' "$line" | cut -f "$c_se")
     if [ "$se" = "true" ]; then
@@ -91,3 +118,5 @@ tail -n +2 "$tsv" | while read -r line; do
         fetch_verified "$fq2" "$fastq_dir/${prefix}_2.fastq.gz" "$md52"
     fi
 done
+manifest_finish
+trap - EXIT

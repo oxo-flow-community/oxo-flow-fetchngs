@@ -271,6 +271,31 @@ def read_lookup(path):
         return {row["run_accession"]: row for row in csv.DictReader(fin, delimiter="\t")}
 
 
+def collect_lookup_fields(lookup_by_run):
+    """Return the NCBI lookup columns in canonical upstream order.
+
+    Upstream buildPipelineMap appends the static ``ncbiLookupFields()`` list
+    to every row; inspecting only the first lookup row would silently drop
+    columns that appear on later rows if the table is ever heterogeneous.
+    Use the ordered union across every row: known fields keep the upstream
+    ``LOOKUP_FIELDS`` order, and any extra string column follows in
+    first-seen order (reserved run/name/label keys and ragged ``None`` keys
+    are ignored).
+    """
+    present = []
+    for lookup_row in lookup_by_run.values():
+        for column in lookup_row:
+            if not isinstance(column, str):
+                continue
+            if column in ("run_accession", "sample_name", "sample_label"):
+                continue
+            if column not in present:
+                present.append(column)
+    ordered = [field for field in LOOKUP_FIELDS if field in present]
+    ordered += [field for field in present if field not in ordered]
+    return ordered
+
+
 def main():
     if len(sys.argv) not in (11, 12):
         sys.exit(
@@ -311,12 +336,7 @@ def main():
         return
 
     lookup_by_run = read_lookup(sample_names_map)
-    lookup_fields = []
-    for lookup_row in lookup_by_run.values():
-        for column in lookup_row:
-            if column not in ("run_accession", "sample_name", "sample_label") and column not in lookup_fields:
-                lookup_fields.append(column)
-        break
+    lookup_fields = collect_lookup_fields(lookup_by_run)
     # Upstream buildPipelineMap: `fields = mapping_fields ? ['sample'] + ... : []`
     fields = ["sample"] + [f.strip().lower() for f in mapping_fields.split(",")] if mapping_fields else []
     keys = pipeline_keys(pipeline, header, lookup_fields)
