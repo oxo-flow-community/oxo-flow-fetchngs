@@ -294,6 +294,100 @@ class ManifestContractTest(unittest.TestCase):
                 "ngs/fastq/S1.fastq.gz\t0\tsize",
             )
 
+    def test_manifest_begin_header_write_failures_and_mutation(self):
+        # Deterministic per-header-line write-failure injection: a shell
+        # function shadows printf, matches the three header formats, writes a
+        # partial chunk when requested and returns 1.
+        shim = r'''printf() {
+    local fmt="${1:-}"
+    local line=""
+    case "$fmt" in
+        '# fetchngs download manifest v1\n') line=1 ;;
+        '# sample\t%s\n') line=2 ;;
+        'path\tbytes\tintegrity\n') line=3 ;;
+    esac
+    if [ -n "$line" ] && { [ "${FAIL_HEADER:-}" = "$line" ] || [ "${FAIL_HEADER:-}" = "all" ]; }; then
+        if [ "${FAIL_PARTIAL:-0}" = "1" ]; then
+            builtin printf 'PARTIAL|'
+        fi
+        return 1
+    fi
+    builtin printf "$@"
+}
+'''
+        begin_cmd = shim + (
+            "set -euo pipefail\n"
+            "source scripts/download_manifest.sh\n"
+            'manifest_begin "$1" "S1"\n'
+            "echo UNREACHABLE\n"
+        )
+        for fail_header, partial in (
+            ("1", "0"), ("2", "0"), ("2", "1"),
+            ("3", "0"), ("3", "1"), ("all", "0"), ("all", "1"),
+        ):
+            with self.subTest(fail_header=fail_header, partial=partial):
+                with tempfile.TemporaryDirectory() as tmp:
+                    manifest = os.path.join(tmp, "manifests", "S1.tsv")
+                    os.makedirs(os.path.dirname(manifest), exist_ok=True)
+                    Path(manifest).write_text("STALE\n", encoding="utf-8")
+                    env = dict(os.environ, FAIL_HEADER=fail_header, FAIL_PARTIAL=partial)
+                    result = subprocess.run(
+                        ["bash", "-c", begin_cmd, "bash", manifest],
+                        cwd=ROOT, capture_output=True, text=True, env=env,
+                    )
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertNotIn("UNREACHABLE", result.stdout)
+                    self.assertFalse(Path(manifest).exists(), "failed begin left old manifest")
+                    self.assertEqual(list(Path(manifest).parent.glob("*.tmp.*")), [])
+
+        # Mutation: restoring the old unchecked header group (separate printf
+        # statements inside `if ! { ...; }`, no `&&`) swallows the line-2
+        # failure and publishes the partial header with rc 0.
+        helper = (SCRIPTS / "download_manifest.sh").read_text(encoding="utf-8")
+        start = helper.index("    if ! {\n")
+        end_marker = "\n    fi\n}\n"
+        end = helper.index(end_marker, start) + len(end_marker)
+        old_header_bug = r'''    if ! {
+        printf '# fetchngs download manifest v1\n'
+        if [ -n "$MANIFEST_SAMPLE" ]; then
+            printf '# sample\t%s\n' "$MANIFEST_SAMPLE"
+        fi
+        printf 'path\tbytes\tintegrity\n'
+    } > "$MANIFEST_TMP"; then
+        rm -f "$MANIFEST_TMP"
+        return 1
+    fi
+}
+'''
+        mutated = helper[:start] + old_header_bug + helper[end:]
+        self.assertNotEqual(mutated, helper)
+        with tempfile.TemporaryDirectory() as tmp:
+            mut_helper = Path(tmp) / "mutated_download_manifest.sh"
+            mut_helper.write_text(mutated, encoding="utf-8")
+            manifest = os.path.join(tmp, "manifests", "S1.tsv")
+            os.makedirs(os.path.dirname(manifest), exist_ok=True)
+            Path(manifest).write_text("STALE\n", encoding="utf-8")
+            command = shim + (
+                "set -euo pipefail\n"
+                'source "$1"\n'
+                'manifest_begin "$2" "S1"\n'
+                "manifest_finish\n"
+                "echo PUBLISHED\n"
+            )
+            env = dict(os.environ, FAIL_HEADER="2", FAIL_PARTIAL="1")
+            result = subprocess.run(
+                ["bash", "-c", command, "bash", str(mut_helper), manifest],
+                cwd=ROOT, capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("PUBLISHED", result.stdout)
+            lines = Path(manifest).read_text().splitlines()
+            self.assertEqual(lines[:2], [
+                "# fetchngs download manifest v1",
+                "PARTIAL|path\tbytes\tintegrity",
+            ])
+            self.assertEqual(list(Path(manifest).parent.glob("*.tmp.*")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

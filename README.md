@@ -441,6 +441,9 @@ branches.
   before moving them into place). A failed run removes the previous manifest
   (and its temp file) at start and leaves no new manifest or orphan temp file
   behind, including failures during rule setup before the download begins.
+  Header-write failures (including partial writes) fail `manifest_begin`
+  closed; fatal signal termination that bypasses shell EXIT traps (e.g.
+  SIGXFSZ under `RLIMIT_FSIZE`) is outside this cleanup contract.
   `--rerun` still re-executes the shell, re-verifies/repairs every
   file through the existing md5/vdb-validate checks, and rewrites the
   manifest. A rule that legitimately selects or produces no files writes a
@@ -498,14 +501,15 @@ concurrent SDK-bootstrap lock, PRIDE stale/metadata/checksum/timeout checks,
 fallback opt-out samplesheet links, per-rule completion-manifest content
 (paths, byte sizes, integrity tokens) and stale-manifest removal on failure,
 including early setup-failure cleanup before the download starts, zero-byte/
-missing FastQ/run-info/mergers rejection, header-only manifests for empty
-selections, and mutation self-tests that
-restore the old fallback/wget/checksum/timeout/lockless or non-empty-check
-behavior), `test/test_manifest_contract.py` (static rule/output + helper-script
-manifest wiring, required `--manifest` failure branches, atomic
-helper finish/failure cleanup, non-empty file-entry contract and
-mutation self-tests reverting the `output = []`/manifest/`--manifest`/`-s`
-wiring), strict-shell and
+missing FastQ/run-info/mergers rejection, cached zero-byte FTP/Aspera
+re-download and empty ascp-output guards, manifest header-write failure
+cleanup, header-only manifests for empty selections, and mutation self-tests
+that restore the old fallback/wget/checksum/timeout/lockless or
+non-empty-check behavior), `test/test_manifest_contract.py` (static
+rule/output + helper-script manifest wiring, required `--manifest` failure
+branches, atomic helper finish/failure cleanup, non-empty file-entry and
+header-write failure contracts and mutation self-tests reverting the
+`output = []`/manifest/`--manifest`/`-s`/header-chain wiring), strict-shell and
 lookup-field-union regression tests in `test/test_scripts.py`, workflow/metadata
 consistency checks, a
 dry-run matrix (default, PRIDE-only, `skip_download`, `sample_names`, all

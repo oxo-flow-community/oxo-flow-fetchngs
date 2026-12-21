@@ -1161,7 +1161,7 @@ tail -n +2 "$tsv" | while read -r line; do
         # Upstream invokes the runtime-installed client with the RSA bypass
         # key (upstream script: `"$ASCP" ${args} -i "$BYPASS_KEY" ...`)
         "$ASCP" -QT -l 300m -P33001 -i "$BYPASS_KEY" "era-fasp@$url" "$out" || exit 1
-        [ -s "$out" ] || { echo "ERROR: ascp produced no/empty output for $base" >&2; exit 1; }
+        [ -s "$out" ] || { echo "ERROR: ascp produced no/empty output for $base" >&2; rm -f "$out"; exit 1; }
         printf '%s  %s\\n' "$expected" "$base" > "$md5_dir/${base}.md5"
         (cd "$fastq_dir" && md5sum -c "md5/${base}.md5") || exit 1
         manifest_add_file "ngs/fastq/$base" "$out" "md5:$expected"

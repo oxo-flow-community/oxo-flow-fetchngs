@@ -458,6 +458,93 @@ class PrideBranchTest(unittest.TestCase):
                 "old ordering did not reproduce the leaked temp manifest",
             )
 
+    def test_pride_download_header_write_failures_and_mutation(self):
+        cmds = T.debug_commands()
+        meta_cmd = cmds["pride_files_metadata_pride_PXD000001"]
+        dl_cmd = cmds["pride_download_pride_PXD000001"]
+        shim = r'''printf() {
+    local fmt="${1:-}"
+    local line=""
+    case "$fmt" in
+        '# fetchngs download manifest v1\n') line=1 ;;
+        '# sample\t%s\n') line=2 ;;
+        'path\tbytes\tintegrity\n') line=3 ;;
+    esac
+    if [ -n "$line" ] && { [ "${FAIL_HEADER:-}" = "$line" ] || [ "${FAIL_HEADER:-}" = "all" ]; }; then
+        if [ "${FAIL_PARTIAL:-0}" = "1" ]; then
+            builtin printf 'PARTIAL|'
+        fi
+        return 1
+    fi
+    builtin printf "$@"
+}
+'''
+        manifest_rel = (Path("results") / "proteomics" / "manifests" /
+                        "PXD000001.pride_download.tsv")
+
+        for fail_header, partial in (
+            ("1", "0"), ("2", "1"), ("3", "1"), ("all", "1"),
+        ):
+            with self.subTest(fail_header=fail_header), T.test_workdir() as tmp:
+                self.install_stub(tmp)
+                self.assertEqual(T.run_rule(tmp, meta_cmd).returncode, 0)
+                manifest = tmp / manifest_rel
+                manifest.parent.mkdir(parents=True, exist_ok=True)
+                manifest.write_text("STALE\n", encoding="utf-8")
+                result = T.run_rule(
+                    tmp, shim + dl_cmd,
+                    {"FAIL_HEADER": fail_header, "FAIL_PARTIAL": partial},
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(manifest.exists(), "header failure published a manifest")
+                self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
+                self.assertEqual(
+                    list((tmp / "results" / "proteomics").glob(".pride_*")), [])
+
+        # Mutation: restoring the old unchecked header group publishes the
+        # partial header with rc 0, so the production assertions above catch it.
+        helper = (T.ROOT / "scripts" / "download_manifest.sh").read_text(encoding="utf-8")
+        start = helper.index("    if ! {\n")
+        end_marker = "\n    fi\n}\n"
+        end = helper.index(end_marker, start) + len(end_marker)
+        old_header_bug = r'''    if ! {
+        printf '# fetchngs download manifest v1\n'
+        if [ -n "$MANIFEST_SAMPLE" ]; then
+            printf '# sample\t%s\n' "$MANIFEST_SAMPLE"
+        fi
+        printf 'path\tbytes\tintegrity\n'
+    } > "$MANIFEST_TMP"; then
+        rm -f "$MANIFEST_TMP"
+        return 1
+    fi
+}
+'''
+        mutated_helper = helper[:start] + old_header_bug + helper[end:]
+        self.assertNotEqual(mutated_helper, helper)
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            self.assertEqual(T.run_rule(tmp, meta_cmd).returncode, 0)
+            manifest = tmp / manifest_rel
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text("STALE\n", encoding="utf-8")
+            mut_helper = tmp / "mutated_download_manifest.sh"
+            mut_helper.write_text(mutated_helper, encoding="utf-8")
+            mutated_cmd = dl_cmd.replace(
+                "source scripts/download_manifest.sh",
+                "source %s" % mut_helper,
+                1,
+            )
+            self.assertNotEqual(mutated_cmd, dl_cmd)
+            result = T.run_rule(
+                tmp, shim + mutated_cmd,
+                {"FAIL_HEADER": "2", "FAIL_PARTIAL": "1"},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            lines = manifest.read_text().splitlines()
+            self.assertEqual(lines[0], "# fetchngs download manifest v1")
+            self.assertEqual(lines[1], "PARTIAL|path\tbytes\tintegrity")
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
+
     def test_pride_timeout_wrapper_policy_and_mutation(self):
         cmds = T.debug_commands()
         meta_cmd = cmds["pride_files_metadata_pride_PXD000001"]

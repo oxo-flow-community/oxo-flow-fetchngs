@@ -70,7 +70,8 @@ if os.environ.get('ASCP_FAIL') == '1':
 url, out = argv[-2], argv[-1]
 base = url.split('/')[-1]
 with open(out, 'wb') as fh:
-    fh.write(('PAYLOAD:' + base + '\\n').encode())
+    if os.environ.get('ASCP_EMPTY') != '1':
+        fh.write(('PAYLOAD:' + base + '\\n').encode())
 '''
         path = os.path.join(sdk, 'ascp')
         with open(path, 'w', encoding='utf-8') as fh:
@@ -465,6 +466,96 @@ class FastqdlBranchTest(unittest.TestCase):
 class AsperaBranchTest(unittest.TestCase):
     def install_stub(self, tmp):
         T.write_stub(tmp / "bin", "ascli", ASCLI_STUB)
+
+    def test_aspera_cached_zero_byte_redownload_and_mutation(self):
+        cmd = T.debug_commands(T.EDITS_ASPERA)["sra_fastq_aspera_sra_SRR9984183"]
+        f1 = "fasp.example:/vol1/SRR1.fastq.gz"
+        rows = [T.download_row(
+            id="SRX1_SRR1", run_accession="SRR1", fastq_aspera=f1,
+            md5_1=T.md5_hex(b""), single_end="true",
+        )]
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            T.write_runinfo_owned(tmp, "SRR9984183", rows, T.DOWNLOAD_HEADER)
+            fastq = tmp / "results" / "ngs" / "fastq"
+            cached = fastq / "SRX1_SRR1.fastq.gz"
+            cached.write_bytes(b"")
+            manifest = tmp / "results" / "ngs" / "manifests" / "SRR9984183.sra_fastq_aspera.tsv"
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text("STALE\n", encoding="utf-8")
+            result = T.run_rule(tmp, cmd)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(len(T.read_calls(tmp, "ascp")), 1)
+            self.assertGreater(cached.stat().st_size, 0)
+            self.assertFalse(manifest.exists())
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
+
+        old_check = (
+            '        if [ -s "$out" ] && printf \'%s  %s\\\\n\' "$expected" "$base" | '
+            '(cd "$fastq_dir" && md5sum -c - > /dev/null 2>&1); then\n'
+        )
+        self.assertIn(old_check, T.MAIN_TEXT)
+        mutated = T.debug_commands_mutated([
+            ('download_method = { default = "ftp"', 'download_method = { default = "aspera"'),
+            (old_check, old_check.replace('if [ -s "$out" ]', 'if [ -f "$out" ]', 1)),
+        ])["sra_fastq_aspera_sra_SRR9984183"]
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            T.write_runinfo_owned(tmp, "SRR9984183", rows, T.DOWNLOAD_HEADER)
+            fastq = tmp / "results" / "ngs" / "fastq"
+            cached = fastq / "SRX1_SRR1.fastq.gz"
+            cached.write_bytes(b"")
+            manifest = tmp / "results" / "ngs" / "manifests" / "SRR9984183.sra_fastq_aspera.tsv"
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text("STALE\n", encoding="utf-8")
+            result = T.run_rule(tmp, mutated)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("manifest file is empty", result.stderr)
+            self.assertEqual(T.read_calls(tmp, "ascp"), [])
+            self.assertEqual(cached.stat().st_size, 0)
+
+    def test_aspera_empty_output_guard_and_mutation(self):
+        cmd = T.debug_commands(T.EDITS_ASPERA)["sra_fastq_aspera_sra_SRR9984183"]
+        f1 = "fasp.example:/vol1/SRR1.fastq.gz"
+        rows = [T.download_row(
+            id="SRX1_SRR1", run_accession="SRR1", fastq_aspera=f1,
+            md5_1=T.md5_hex(b""), single_end="true",
+        )]
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            T.write_runinfo_owned(tmp, "SRR9984183", rows, T.DOWNLOAD_HEADER)
+            fastq = tmp / "results" / "ngs" / "fastq"
+            manifest = tmp / "results" / "ngs" / "manifests" / "SRR9984183.sra_fastq_aspera.tsv"
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text("STALE\n", encoding="utf-8")
+            result = T.run_rule(tmp, cmd, {"ASCP_EMPTY": "1"})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("ascp produced no/empty output", result.stderr)
+            self.assertEqual(list(fastq.glob("*.fastq.gz")), [])
+            self.assertEqual(list((fastq / "md5").glob("*.md5")), [])
+            self.assertFalse(manifest.exists())
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
+
+        guard = (
+            '        [ -s "$out" ] || { echo "ERROR: ascp produced no/empty output for $base" >&2; '
+            'rm -f "$out"; exit 1; }\n'
+        )
+        self.assertIn(guard, T.MAIN_TEXT)
+        mutated = T.debug_commands_mutated([
+            ('download_method = { default = "ftp"', 'download_method = { default = "aspera"'),
+            (guard, ""),
+        ])["sra_fastq_aspera_sra_SRR9984183"]
+        with T.test_workdir() as tmp:
+            self.install_stub(tmp)
+            T.write_runinfo_owned(tmp, "SRR9984183", rows, T.DOWNLOAD_HEADER)
+            fastq = tmp / "results" / "ngs" / "fastq"
+            result = T.run_rule(tmp, mutated, {"ASCP_EMPTY": "1"})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("manifest file is empty", result.stderr)
+            leaked = fastq / "SRX1_SRR1.fastq.gz"
+            self.assertTrue(leaked.exists(), "old code did not publish the empty ascp output")
+            self.assertEqual(leaked.stat().st_size, 0)
+            self.assertEqual(len(list((fastq / "md5").glob("*.md5"))), 1)
 
     def test_aspera_paired_single_md5_rerun_and_errors(self):
         cmd = T.debug_commands(T.EDITS_ASPERA)["sra_fastq_aspera_sra_SRR9984183"]

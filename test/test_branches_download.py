@@ -379,6 +379,110 @@ class FtpBranchTest(unittest.TestCase):
             self.assertEqual(manifest.read_text().splitlines(), manifest_rows)
 
 
+    def test_zero_byte_cached_redownload_ftp_inline_and_fallback_and_mutations(self):
+        empty_md5 = T.md5_hex(b"")
+        url = "ftp://example/SRR1.fastq.gz"
+        rows = [T.download_row(
+            id="SRX1_SRR1", run_accession="SRR1", fastq_1=url,
+            md5_1=empty_md5, single_end="true",
+        )]
+        header = ["id", "run_accession", "fastq_1", "fastq_2", "md5_1", "md5_2", "single_end"]
+
+        def seed(tmp, manifest_name, names):
+            fastq = tmp / "results" / "ngs" / "fastq"
+            for name in names:
+                (fastq / name).write_bytes(b"")
+            manifest = tmp / "results" / "ngs" / "manifests" / manifest_name
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text("STALE\n", encoding="utf-8")
+            return fastq, manifest
+
+        # Inline FTP rule: a zero-byte cache whose md5 matches the empty-file
+        # md5 must not be reused; wget is invoked and the rule fails closed.
+        ftp_cmd = T.debug_commands()["sra_fastq_ftp_sra_SRR9984183"]
+        with T.test_workdir() as tmp:
+            T.write_stub(tmp / "bin", "wget", WGET_STUB)
+            T.write_runinfo_owned(tmp, "SRR9984183", rows, header)
+            fastq, manifest = seed(tmp, "SRR9984183.sra_fastq_ftp.tsv",
+                                   ["SRX1_SRR1.fastq.gz"])
+            result = T.run_rule(tmp, ftp_cmd)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(len(T.read_calls(tmp, "wget")), 1)
+            self.assertFalse((fastq / "SRX1_SRR1.fastq.gz").exists())
+            self.assertFalse(manifest.exists())
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
+
+        ftp_old = (
+            '        if [ -s "$out" ] && printf \'%s  %s\\n\' "$expected" "$base" | '
+            '(cd "$fastq_dir" && md5sum -c - > /dev/null 2>&1); then\n'
+        )
+        self.assertIn(ftp_old, T.MAIN_TEXT)
+        mutated_ftp = T.debug_commands_mutated([(
+            ftp_old, ftp_old.replace('if [ -s "$out" ]', 'if [ -f "$out" ]', 1)
+        )])["sra_fastq_ftp_sra_SRR9984183"]
+        with T.test_workdir() as tmp:
+            T.write_stub(tmp / "bin", "wget", WGET_STUB)
+            T.write_runinfo_owned(tmp, "SRR9984183", rows, header)
+            fastq, manifest = seed(tmp, "SRR9984183.sra_fastq_ftp.tsv",
+                                   ["SRX1_SRR1.fastq.gz"])
+            result = T.run_rule(tmp, mutated_ftp)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("manifest file is empty", result.stderr)
+            self.assertEqual(T.read_calls(tmp, "wget"), [])
+            self.assertEqual((fastq / "SRX1_SRR1.fastq.gz").stat().st_size, 0)
+
+        # FTP fallback helper script (download_method=aspera, FTP arm).
+        fallback_cmd = T.debug_commands(T.EDITS_ASPERA)[
+            "sra_fastq_ftp_aspera_fallback_sra_SRR9984183"]
+        url1, url2 = "ftp://example/SRR1_1.fastq.gz", "ftp://example/SRR1_2.fastq.gz"
+        fb_rows = [T.download_row(
+            id="SRX1_SRR1", run_accession="SRR1",
+            fastq_1=url1, fastq_2=url2,
+            md5_1=empty_md5, md5_2=empty_md5, single_end="false",
+        )]
+        fb_names = ["SRX1_SRR1_1.fastq.gz", "SRX1_SRR1_2.fastq.gz"]
+        script_path = T.ROOT / "scripts" / "sra_fastq_ftp_aspera_runs.sh"
+        script_text = script_path.read_text(encoding="utf-8")
+        script_old = (
+            '        if [ -s "$out" ] && printf \'%s  %s\\n\' "$expected" "$base" | '
+            '(cd "$fastq_dir" && md5sum -c - > /dev/null 2>&1); then\n'
+        )
+        self.assertIn(script_old, script_text)
+        mutated_script_text = script_text.replace(
+            script_old,
+            script_old.replace('if [ -s "$out" ]', 'if [ -f "$out" ]', 1),
+            1,
+        )
+
+        with T.test_workdir() as tmp:
+            T.write_stub(tmp / "bin", "wget", WGET_STUB)
+            T.write_runinfo_owned(tmp, "SRR9984183", fb_rows, header)
+            fastq, manifest = seed(
+                tmp, "SRR9984183.sra_fastq_ftp_aspera_fallback.tsv", fb_names)
+            result = T.run_rule(tmp, fallback_cmd)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(len(T.read_calls(tmp, "wget")), 1)
+            self.assertFalse((fastq / "SRX1_SRR1_1.fastq.gz").exists())
+            self.assertFalse(manifest.exists())
+            self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
+
+        with T.test_workdir() as tmp:
+            T.write_stub(tmp / "bin", "wget", WGET_STUB)
+            T.write_runinfo_owned(tmp, "SRR9984183", fb_rows, header)
+            fastq, manifest = seed(
+                tmp, "SRR9984183.sra_fastq_ftp_aspera_fallback.tsv", fb_names)
+            mut_script = tmp / "mutated_sra_fastq_ftp_aspera_runs.sh"
+            mut_script.write_text(mutated_script_text, encoding="utf-8")
+            mutated_cmd = fallback_cmd.replace(
+                "scripts/sra_fastq_ftp_aspera_runs.sh", str(mut_script), 1)
+            self.assertNotEqual(mutated_cmd, fallback_cmd)
+            result = T.run_rule(tmp, mutated_cmd)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("manifest file is empty", result.stderr)
+            self.assertEqual(T.read_calls(tmp, "wget"), [])
+            self.assertEqual((fastq / "SRX1_SRR1_1.fastq.gz").stat().st_size, 0)
+
+
 class PrefetchBranchTest(unittest.TestCase):
     def install_stubs(self, tmp):
         for name, body in (

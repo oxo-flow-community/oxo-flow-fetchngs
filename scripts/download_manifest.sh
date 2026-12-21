@@ -27,7 +27,10 @@
 #                       recognised checksum when present in metadata)
 # Directory rows (prefetch run directories) record `-` as the byte count.
 # A failed run removes the previous published manifest and leaves no new one
-# or unpublished temp file behind.
+# or unpublished temp file behind. Any header write failure (including a
+# partial write) fails manifest_begin, cleans the temp and returns nonzero.
+# Fatal signal termination (e.g. SIGXFSZ under RLIMIT_FSIZE) bypasses shell
+# EXIT traps and is outside this cleanup contract, as with any shell trap.
 #
 # Usage (caller sets strict mode first and owns the EXIT trap; install the
 # trap immediately after manifest_begin, before any setup work, so early
@@ -52,11 +55,17 @@ manifest_begin() {
     rm -f "$MANIFEST_PATH"
     MANIFEST_TMP="${MANIFEST_PATH}.tmp.$$"
     rm -f "$MANIFEST_TMP"
+    # `set -e` is suppressed inside the `if` condition, so chain every header
+    # write explicitly: a failure of line 1 or 2 must fail the whole group
+    # rather than being masked by a succeeding later line.
     if ! {
-        printf '# fetchngs download manifest v1\n'
-        if [ -n "$MANIFEST_SAMPLE" ]; then
-            printf '# sample\t%s\n' "$MANIFEST_SAMPLE"
-        fi
+        printf '# fetchngs download manifest v1\n' &&
+        { if [ -n "$MANIFEST_SAMPLE" ]; then
+              printf '# sample\t%s\n' "$MANIFEST_SAMPLE"
+          else
+              true
+          fi
+        } &&
         printf 'path\tbytes\tintegrity\n'
     } > "$MANIFEST_TMP"; then
         rm -f "$MANIFEST_TMP"
