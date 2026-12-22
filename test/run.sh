@@ -6,10 +6,40 @@ cd "$(dirname "$0")/.."
 OXO=${OXO:-oxo-flow}
 export OXO
 
-tmpdir=$(mktemp -d)
-trap 'rm -rf "$tmpdir"' EXIT
+# env_pin_audit.py imports tomllib (Python >= 3.11); fail early with a clear
+# message instead of partway through the suite on a system python3.
+if ! python3 -c 'import tomllib' >/dev/null 2>&1; then
+    echo "ERROR: test/run.sh requires Python >= 3.11 (with tomllib) on PATH as python3" >&2
+    exit 1
+fi
+
 # Fresh state: engine's freshness gate skips rules whose outputs already
 # exist; results/ and .oxo-flow are gitignored leftovers from live runs.
+# Back up any pre-existing user outputs first and restore them on exit.
+source test/lib_preserve.sh
+if ! tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/oxo-fetchngs-test.XXXXXX"); then
+    echo "ERROR: could not create temporary directory for test outputs" >&2
+    exit 1
+fi
+cleanup_on_exit() {
+    local rc=$?
+    local restore_rc=0
+    restore_outputs || restore_rc=$?
+    if [ "$restore_rc" -ne 0 ]; then
+        echo "ERROR: test/run.sh cleanup could not restore all pre-existing outputs (restore rc=$restore_rc); backup retained" >&2
+        if [ "$rc" -eq 0 ]; then
+            rc=$restore_rc
+        fi
+    fi
+    if ! rm -rf -- "$tmpdir" 2>/dev/null; then
+        echo "WARNING: could not remove test temporary directory '$tmpdir'" >&2
+    fi
+    exit "$rc"
+}
+trap cleanup_on_exit EXIT
+preserve_outputs results .oxo-flow logs
+echo "==> Output preservation safety checks"
+bash test/preserve_outputs_test.sh
 rm -rf results .oxo-flow logs
 
 fail_if_match() {  # <pattern> <file>: fail when pattern is present
@@ -25,9 +55,9 @@ if grep -nE '^[[:space:]]*localrule[[:space:]]*=[[:space:]]*true' main.oxoflow; 
     exit 1
 fi
 
-echo "==> no lifecycle hooks (engine 0.36 rejects them on the cluster path, #1599)"
+echo "==> no lifecycle hooks (standalone cluster submit rejects them; local run and run --profile execute them)"
 if grep -nE '^[[:space:]]*(on_complete|on_error|on_success|on_failure|pre_exec)[[:space:]]*=' main.oxoflow; then
-    echo "lifecycle/exec hook found; remove it or wait for cluster hook support (Traitome/oxo-flow#1599)" >&2
+    echo "lifecycle/exec hook found; remove it so standalone cluster submit remains accepted" >&2
     exit 1
 fi
 
