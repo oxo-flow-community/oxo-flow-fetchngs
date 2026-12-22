@@ -21,8 +21,15 @@ import os
 import re
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    sys.exit(
+        "env_pin_audit.py requires Python >= 3.11 (tomllib); found Python %s"
+        % sys.version.split()[0]
+    )
 
 ROOT = Path(__file__).resolve().parents[1]
 ENVS = ROOT / "envs"

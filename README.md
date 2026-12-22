@@ -117,6 +117,11 @@ cd oxo-flow-fetchngs
   (`env check` verifies backend/spec readiness; it does not build envs). For
   pre-staged/offline hosts, create the exact runtime envs ahead of time with
   `conda env create -n <yaml-name>-<sha256(envs/<spec>)[:8]> -f envs/<spec>`.
+- **Tests (optional)** — running `bash test/run.sh` needs `oxo-flow`,
+  `bash`, and Python >= 3.11 on `PATH` as `python3` (the offline env-pin
+  audit imports `tomllib`); `test/run.sh` checks the interpreter up front.
+  The workflow itself does not use this host Python; every rule runs in its
+  pinned conda environment.
 - **Disk** — `results/ngs/fastq/` grows with the downloaded FastQ files plus
   `md5/` checksums; the total depends on your input size.
   `results/ngs/metadata/` holds the raw/owned runinfo tables (and, for the
@@ -200,7 +205,8 @@ come before `KEY=VALUE` overrides:
 oxo-flow dry-run main.oxoflow --samples @ids.tsv input=/path/ids.txt
 oxo-flow run main.oxoflow -j 8 --samples @ids.tsv input=/path/ids.txt
 
-# Subset or PRIDE-only (names must exist in the ids file and groups):
+# Subset or PRIDE-only (names must be in the selected sheet/groups; keep the
+# ids file matching for permanent edits):
 oxo-flow run main.oxoflow --samples PXD000001 input=/path/ids.txt
 oxo-flow run main.oxoflow -t combine_samplesheets --samples first:2 input=/path/ids.txt
 ```
@@ -231,8 +237,8 @@ manifests (`sra_ids.txt` / `pride_ids.txt`, gitignored).
 
 ### Configuration
 
-All `[config]` keys in `main.oxoflow` (run flags/overrides come before
-`KEY=VALUE` overrides):
+All `[config]` keys in `main.oxoflow` (run flags come before `KEY=VALUE`
+overrides):
 
 | key | default | allowed / units | notes |
 |---|---|---|---|
@@ -248,6 +254,8 @@ All `[config]` keys in `main.oxoflow` (run flags/overrides come before
 | `nf_core_pipeline` | (empty) | `ampliseq`, `atacseq`, `detaxizer`, `mag`, `metatdenovo`, `rnaseq`, `sarek`, `taxprofiler`, `viralmetagenome`, `viralrecon` | tailors the samplesheet; `metatdenovo`/`viralrecon` add no extra columns |
 | `nf_core_rnaseq_strandedness` | `auto` | string | strandedness written to the samplesheet for `nf_core_pipeline = "rnaseq"` (e.g. `auto`, `forward`, `reverse`, `unstranded`) |
 | `sample_mapping_fields` | `experiment_accession,run_accession,sample_accession,experiment_alias,run_alias,sample_alias,experiment_title,sample_title,sample_description` | comma list | drives `id_mappings.csv` and `multiqc_config.yml` |
+| `email` | (empty) | string | upstream parity only; no runtime effect — no completion email is sent (see [Completion notifications](#completion-notifications-not-available-in-this-release)) |
+| `email_on_fail` | (empty) | string | upstream parity only; no runtime effect — no failure email is sent (see [Completion notifications](#completion-notifications-not-available-in-this-release)) |
 | `proteomics_file_categories` | `RAW` | comma list of `RAW`, `PEAK`, `SEARCH`, `RESULT`, `SPECTRUM_LIBRARY`, `OTHER`, `FASTA` | PRIDE categories to download; must be unique and in canonical order (validated at the config boundary including dry-run); SDRF files are always downloaded when present |
 | `pride_timeout_seconds` | `3600` | seconds | per-call GNU `timeout` bound for every `pridepy` metadata/download call (pridepy 0.0.16 has no built-in HTTP timeout); a timed-out call fails without stale output (deviation from upstream) |
 
@@ -376,22 +384,27 @@ stubbed network tools for FTP/sra-tools/Aspera/fastq-dl, fallback and dbGaP
 branches, `skip_download`, `--sample_names`, PRIDE, all `nf_core_pipeline`
 targets, failure/rerun/stale cleanup, completion-manifest content and
 cleanup), a dry-run matrix across all methods/pipelines and a debug wildcard
-check, metadata/README consistency checks, and the completion-script
-contract. It needs only `oxo-flow`, `python3` and `bash` on `PATH`; it does
-not build conda environments or use the network. Optional
+check, workflow/metadata consistency checks, README/config consistency tests
+(config table keys/defaults, Python prerequisite, backup location and
+failure-injection coverage), and the completion-script contract. It needs
+`oxo-flow`, `bash`, and Python >= 3.11 (with `tomllib`) on `PATH` as
+`python3`; `test/run.sh` checks the interpreter up front. It does not build
+conda environments or use the network. Optional
 `RUN_ENV_SOLVE=1 python3 test/env_pin_audit.py` resolves every env spec for
 linux-64/glibc 2.28 on a conda host.
 
 **Non-destructive:** before cleaning the tree, `test/run.sh` backs up any
-existing `results/`, `.oxo-flow/` and `logs/` to a sibling backup directory
-and restores them on exit (including on failure), so it is safe to run in a
-checkout containing real outputs. Paths are preserved by their full relative
-path (nested paths are not collapsed to a basename), and restoration is
-fail-closed: if any path cannot be restored, the backup is retained and
-reported and the suite exits non-zero (preserving a failing test's status).
-`test/preserve_outputs_test.sh` verifies this in a private sandbox and runs
-first, including backup/restore failure injection through the real
-`test/run.sh`.
+existing `results/`, `.oxo-flow/` and `logs/` to a hidden
+`.oxo-test-backup.*` directory in the checkout's parent directory (falling
+back to `${TMPDIR:-/tmp}` if the parent is not writable) and restores them on
+exit (including on failure), so it is safe to run in a checkout containing
+real outputs. Paths are preserved by their full relative path (nested paths
+are not collapsed to a basename), and restoration is fail-closed: if any path
+cannot be restored, the backup is retained and reported and the suite exits
+non-zero (preserving a failing test's status). `test/preserve_outputs_test.sh`
+verifies this in a private sandbox and runs first, including backup-creation
+and restore failure injection through the real `test/run.sh` (plus
+direct-helper tests for copy-fallback and empty-path failures).
 
 ## Source
 

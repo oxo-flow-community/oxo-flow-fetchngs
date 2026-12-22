@@ -6,6 +6,13 @@ cd "$(dirname "$0")/.."
 OXO=${OXO:-oxo-flow}
 export OXO
 
+# env_pin_audit.py imports tomllib (Python >= 3.11); fail early with a clear
+# message instead of partway through the suite on a system python3.
+if ! python3 -c 'import tomllib' >/dev/null 2>&1; then
+    echo "ERROR: test/run.sh requires Python >= 3.11 (with tomllib) on PATH as python3" >&2
+    exit 1
+fi
+
 # Fresh state: engine's freshness gate skips rules whose outputs already
 # exist; results/ and .oxo-flow are gitignored leftovers from live runs.
 # Back up any pre-existing user outputs first and restore them on exit.

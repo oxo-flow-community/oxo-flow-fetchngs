@@ -534,16 +534,18 @@ if find "$SANDBOX/empty-paths" -maxdepth 2 -name '.oxo-test-backup.*' | grep -q 
     fail "empty backup directory leaked after failed preserve"
 fi
 
-# 9. Restore-failure injection through the actual test/run.sh (isolated stub
-#    sandbox): (a) successful suite + successful restore exits 0 and restores
-#    originals; (b) successful suite + failing restore exits nonzero and keeps
-#    the backup; (c) failing suite + failing restore preserves the suite rc
-#    while keeping the backup. The full-suite sandboxes use real Python 3.11+
-#    (tomllib, as required by env_pin_audit) for run.sh's inline/env checks,
-#    with the bundled branch unittest suite stubbed to exit 0 so the test
-#    exercises run.sh control flow rather than engine behavior; if no such
-#    interpreter is available they are skipped with an explicit note while (c)
-#    still exercises run.sh with stubs.
+# 9. Output-preservation failure injection through the actual test/run.sh
+#    (isolated stub sandbox): (a) successful suite + successful restore exits
+#    0 and restores originals; (b) successful suite + failing restore exits
+#    nonzero and keeps the backup; (c) failing suite + failing restore
+#    preserves the suite rc while keeping the backup; (d) backup-creation
+#    failure exits nonzero, leaves originals in place and leaves no residue.
+#    The full-suite sandboxes use real Python 3.11+ (tomllib, as required by
+#    env_pin_audit) for run.sh's inline/env checks, with the bundled branch
+#    unittest suite stubbed to exit 0 so the test exercises run.sh control
+#    flow rather than engine behavior; if no such interpreter is available
+#    they are skipped with an explicit note while (c) and (d) still exercise
+#    run.sh with stubs.
 REAL_PYTHON=""
 if command -v python3 >/dev/null 2>&1 && python3 -c 'import tomllib' 2>/dev/null; then
     REAL_PYTHON="$(command -v python3)"
@@ -724,6 +726,12 @@ case "\$*" in
             exit 1
         fi
         ;;
+    *oxo-test-backup.*)
+        if [ -f "$sb/repo/.inject-backup-fail" ]; then
+            echo "injected mktemp failure during backup" >&2
+            exit 1
+        fi
+        ;;
 esac
 exec "$REAL_MKTEMP" "\$@"
 EOF
@@ -817,5 +825,45 @@ grep -qF "$(basename "$backup_fail")" "$SANDBOX/run-inject-fail/out.txt" \
     || fail "run.sh did not report retained backup path after suite failure"
 [ "$(cat "$backup_fail/results/orig.txt")" = "suite-preserved" ] \
     || fail "retained backup lost results after suite+restore failure"
+
+# 9d. Backup-creation failure through the actual test/run.sh: failing mktemp
+#     for the backup directory makes run.sh exit nonzero with a clear error,
+#     leaves pre-existing outputs intact, and leaves no backup/tmp residue.
+make_runsh_sandbox "$SANDBOX/run-inject-backup" stub
+: > "$SANDBOX/run-inject-backup/repo/.inject-backup-fail"
+mkdir -p "$SANDBOX/run-inject-backup/tmp"
+set +e
+(
+    cd "$SANDBOX/run-inject-backup/repo"
+    export PATH="$SANDBOX/run-inject-backup/bin:$PATH"
+    export OXO="$SANDBOX/run-inject-backup/bin/oxo-flow"
+    export TMPDIR="$SANDBOX/run-inject-backup/tmp"
+    bash test/run.sh
+) >"$SANDBOX/run-inject-backup/out.txt" 2>&1
+run_backup_fail_rc=$?
+set -e
+[ "$run_backup_fail_rc" -ne 0 ] || fail "test/run.sh returned 0 despite backup failure"
+if grep -q '^PASS$' "$SANDBOX/run-inject-backup/out.txt"; then
+    fail "run.sh reached PASS despite backup failure"
+fi
+grep -q "could not create a backup directory" "$SANDBOX/run-inject-backup/out.txt" \
+    || fail "run.sh did not surface backup failure diagnostic"
+grep -q "aborting without deleting them" "$SANDBOX/run-inject-backup/out.txt" \
+    || fail "run.sh did not report fail-closed abort on backup failure"
+[ "$(cat "$SANDBOX/run-inject-backup/repo/results/orig.txt")" = "suite-preserved" ] \
+    || fail "run.sh backup failure lost/changed results/orig.txt"
+[ "$(cat "$SANDBOX/run-inject-backup/repo/.oxo-flow/state")" = "state" ] \
+    && [ "$(cat "$SANDBOX/run-inject-backup/repo/logs/run.log")" = "log" ] \
+    || fail "run.sh backup failure lost/changed other preserved outputs"
+if find "$SANDBOX/run-inject-backup" -maxdepth 2 \
+    \( -name '.oxo-test-backup.*' -o -name 'oxo-test-backup.*' \) | grep -q .; then
+    fail "backup directory left behind after run.sh backup failure"
+fi
+if find "$SANDBOX/run-inject-backup/repo" -name '.oxo-restore.*' | grep -q .; then
+    fail "restore staging directory left behind after run.sh backup failure"
+fi
+if find "$SANDBOX/run-inject-backup/tmp" -mindepth 1 | grep -q .; then
+    fail "run.sh left temporary files after backup failure: $(find "$SANDBOX/run-inject-backup/tmp" -mindepth 1)"
+fi
 
 echo "PASS: preserve_outputs safety checks (bash ${BASH_VERSION})"
