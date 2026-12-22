@@ -44,9 +44,9 @@
 # fidelity table in README.md. The upstream PIPELINE_COMPLETION
 # (workflow.onComplete / workflow.onError) is implemented by
 # scripts/pipeline_completion.sh but is not wired as [workflow]
-# on_complete / on_error hooks: workflow lifecycle hooks are unavailable in
-# the pinned engine release. Both notification keys default empty, so the
-# upstream hooks are no-ops in the default configuration.
+# on_complete / on_error hooks: the engine's cluster path rejects workflow
+# lifecycle hooks. Both notification keys default empty, so the upstream
+# hooks are no-ops in the default configuration.
 #
 # Cluster compatibility: rules carry no `localrule = true` (the cluster
 # path rejects local rules and every rule's inputs/outputs live on the
@@ -123,9 +123,9 @@ sample_mapping_fields = "experiment_accession,run_accession,sample_accession,exp
 #                    on the host) after a run without failed rules
 #   - email_on_fail  address mailed after a failed run; falls back to `email`
 #                    when empty
-# The workflow-level terminal hooks are not declared: workflow lifecycle
-# hooks are unavailable in the pinned engine release. The keys are retained
-# for upstream parity and reserved for when hooks are supported; with both
+# The workflow-level terminal hooks are not declared: the engine's cluster
+# path rejects workflow lifecycle hooks. The keys are retained for upstream
+# parity and reserved for when cluster-path hooks are supported; with both
 # empty (the default) the upstream hooks are no-ops anyway.
 # Because hooks are currently unwired, no notification is sent by any run;
 # scripts/pipeline_completion.sh implements the notification logic and

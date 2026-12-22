@@ -262,10 +262,10 @@ overrides):
 ### Completion notifications (not available in this release)
 
 Upstream's `PIPELINE_COMPLETION` summary email is **not active** in this
-port: the pinned engine release does not support the `[workflow]
-on_complete` / `on_error` lifecycle hooks, so they are not declared and **no
-completion email is sent**. `scripts/pipeline_completion.sh` keeps the
-upstream summary/troubleshooting logic for when hooks are available, and
+port: the engine's cluster path rejects the `[workflow] on_complete` /
+`on_error` lifecycle hooks, so they are not declared and **no completion
+email is sent**. `scripts/pipeline_completion.sh` keeps the upstream
+summary/troubleshooting logic for when cluster-path hooks are supported, and
 `email` / `email_on_fail` remain in `main.oxoflow` only for upstream config
 parity (both default empty and have no runtime effect — do not rely on
 them).
@@ -286,7 +286,7 @@ live in [PORTING.md](PORTING.md).
 | samplesheet + mappings | `sra_to_samplesheet` mirrors upstream `buildPipelineMap` for all `nf_core_pipeline` targets; `combine_samplesheets` / `combine_mappings` gather selected ids with `keepHeader` + sorted rows; `multiqc_mappings_config` writes `multiqc_config.yml` |
 | `--sample_names` | `sra_sample_names` resolves run/experiment/sample/study precedence, collisions and the 200-character limit, with NCBI GEO lookup for GSM/geo/ncbi fields and a report; validation runs after metadata fetch but before any download |
 | PRIDE (`PXD…`) | `pride_files_metadata` lists project files (JSON-validated) and `pride_download` selects `proteomics_file_categories` + SDRF, downloads with `pride_timeout_seconds` timeouts and checksum/size verification, then atomically publishes under `proteomics/files/<PXD>/` |
-| completion / versions | `scripts/pipeline_completion.sh` has the upstream summary logic but lifecycle hooks are not wired (no email is sent); `versions.yml` is available via `oxo-flow report --versions-yml` |
+| completion / versions | `scripts/pipeline_completion.sh` has the upstream summary logic but lifecycle hooks are not wired because the cluster path rejects them (no email is sent); `versions.yml` is available via `oxo-flow report --versions-yml` |
 
 ## Excluded upstream branches
 
@@ -318,7 +318,8 @@ live in [PORTING.md](PORTING.md).
   workdir (no `localrule = true`). Environments are content-addressed pinned
   conda specs under `envs/`; for `--skip-env-setup`/offline cluster runs,
   pre-stage the exact `<yaml-name>-<sha256(spec)[:8]>` environments on the
-  compute nodes. Completion/error emails are not sent in this release (see
+  compute nodes. Completion/error emails are not sent in this release
+  because the cluster path rejects workflow lifecycle hooks (see
   "Completion notifications").
 - **Sample/group sync:** ids used for per-id expansion must be listed in the
   matching `[[sample_groups]]` source (`sra` or `pride`). `[config] input` is
@@ -385,8 +386,9 @@ branches, `skip_download`, `--sample_names`, PRIDE, all `nf_core_pipeline`
 targets, failure/rerun/stale cleanup, completion-manifest content and
 cleanup), a dry-run matrix across all methods/pipelines and a debug wildcard
 check, workflow/metadata consistency checks, README/config consistency tests
-(config table keys/defaults, Python prerequisite, backup location and
-failure-injection coverage), and the completion-script contract. It needs
+(config table keys/defaults, Python prerequisite, backup location,
+failure-injection coverage and cluster-path lifecycle-hook behavior), and
+the completion-script contract. It needs
 `oxo-flow`, `bash`, and Python >= 3.11 (with `tomllib`) on `PATH` as
 `python3`; `test/run.sh` checks the interpreter up front. It does not build
 conda environments or use the network. Optional

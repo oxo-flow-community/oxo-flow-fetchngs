@@ -8,6 +8,7 @@ keep the README aligned with the code and executed tests it describes.
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,8 @@ def _read(*parts):
 
 README_TEXT = _read("README.md")
 MAIN_TEXT = _read("main.oxoflow")
+PORTING_TEXT = _read("PORTING.md")
+PIPELINE_COMPLETION_TEXT = _read("scripts", "pipeline_completion.sh")
 RUN_SH_TEXT = _read("test", "run.sh")
 ENV_AUDIT_TEXT = _read("test", "env_pin_audit.py")
 LIB_TEXT = _read("test", "lib_preserve.sh")
@@ -229,6 +232,152 @@ class ReadmeSelectionScopeTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             with open(out, encoding="utf-8") as fin:
                 self.assertEqual(fin.read().splitlines(), ["SRX9504942"])
+
+
+class ReadmeLifecycleHookAccuracyTest(unittest.TestCase):
+    @staticmethod
+    def _flat(text):
+        # Drop leading shell/TOML comment markers so a phrase wrapped across
+        # commented lines (main.oxoflow, pipeline_completion.sh) stays
+        # contiguous; markdown/code prose is otherwise unaffected.
+        uncommented = re.sub(r"(?m)^\s*#\s*", "", text)
+        return " ".join(uncommented.split())
+
+    def test_lifecycle_hook_limitation_is_scoped_to_cluster_path(self):
+        completion = _section(
+            README_TEXT, r"^### Completion notifications.*$"
+        )
+        flat_completion = self._flat(completion)
+        self.assertIn("engine's cluster path rejects", flat_completion)
+        self.assertIn("on_complete", flat_completion)
+        self.assertIn("on_error", flat_completion)
+        flat_readme = self._flat(README_TEXT)
+        self.assertNotRegex(
+            flat_readme,
+            r"(?i)lifecycle hooks are unavailable|"
+            r"does not support the `?\[workflow\]",
+        )
+        for label, text in (
+            ("README.md", README_TEXT),
+            ("PORTING.md", PORTING_TEXT),
+            ("main.oxoflow", MAIN_TEXT),
+            ("scripts/pipeline_completion.sh", PIPELINE_COMPLETION_TEXT),
+        ):
+            flat = self._flat(text)
+            self.assertIn(
+                "cluster path rejects workflow lifecycle hooks", flat,
+                "%s should scope the lifecycle-hook limitation to the "
+                "cluster path" % label,
+            )
+            self.assertNotRegex(
+                flat,
+                r"(?i)lifecycle hooks are unavailable|"
+                r"does not support .*lifecycle hooks",
+                "%s should not claim engine-wide lack of lifecycle hooks" % label,
+            )
+        flat_main = self._flat(MAIN_TEXT)
+        self.assertGreaterEqual(
+            flat_main.count("cluster path rejects"), 2,
+            "both main.oxoflow lifecycle-hook comments should mention the "
+            "cluster path",
+        )
+        flat_porting = self._flat(PORTING_TEXT)
+        self.assertIn("on_complete", flat_porting)
+        self.assertIn("on_error", flat_porting)
+
+    def test_engine_executes_hooks_locally_and_rejects_them_on_cluster_path(self):
+        configured = os.environ.get("OXO") or "oxo-flow"
+        oxo = shutil.which(configured)
+        if not oxo and os.path.exists(configured):
+            oxo = configured
+        if not oxo:
+            self.skipTest("oxo-flow not available for lifecycle-hook guard")
+
+        def make_case(root, name, workflow_body):
+            case_dir = os.path.join(root, name)
+            home = os.path.join(case_dir, "home")
+            tmpdir = os.path.join(case_dir, "tmp")
+            os.makedirs(home)
+            os.makedirs(tmpdir)
+            env = os.environ.copy()
+            env["HOME"] = home
+            env["TMPDIR"] = tmpdir
+            workflow = os.path.join(case_dir, name + ".oxoflow")
+            with open(workflow, "w", encoding="utf-8") as fout:
+                fout.write(workflow_body)
+            return case_dir, env, workflow
+
+        hooks = (
+            'on_complete = "echo COMPLETE > done.marker"\n'
+            'on_error = "echo ERROR > err.marker"\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ok_dir, ok_env, ok_wf = make_case(
+                tmp, "ok",
+                "[workflow]\n"
+                'name = "hookcheck"\n'
+                'version = "1.0.0"\n' + hooks + "\n"
+                "[[rules]]\n"
+                'name = "hello"\n'
+                'shell = "echo hi > out.txt"\n'
+                'output = ["out.txt"]\n',
+            )
+            validate = subprocess.run(
+                [oxo, "validate", ok_wf], cwd=ok_dir, env=ok_env,
+                capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(
+                validate.returncode, 0, validate.stdout + validate.stderr
+            )
+            run_ok = subprocess.run(
+                [oxo, "run", ok_wf, "--skip-env-setup"], cwd=ok_dir,
+                env=ok_env, capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(
+                run_ok.returncode, 0, run_ok.stdout + run_ok.stderr
+            )
+            with open(os.path.join(ok_dir, "done.marker"), encoding="utf-8") as fin:
+                self.assertEqual(fin.read().strip(), "COMPLETE")
+
+            fail_dir, fail_env, fail_wf = make_case(
+                tmp, "fail",
+                "[workflow]\n"
+                'name = "hookcheck-fail"\n'
+                'version = "1.0.0"\n' + hooks + "\n"
+                "[[rules]]\n"
+                'name = "boom"\n'
+                'shell = "echo failing >&2; exit 3"\n',
+            )
+            run_fail = subprocess.run(
+                [oxo, "run", fail_wf, "--skip-env-setup"], cwd=fail_dir,
+                env=fail_env, capture_output=True, text=True, timeout=120,
+            )
+            self.assertNotEqual(
+                run_fail.returncode, 0, run_fail.stdout + run_fail.stderr
+            )
+            with open(os.path.join(fail_dir, "err.marker"), encoding="utf-8") as fin:
+                self.assertEqual(fin.read().strip(), "ERROR")
+
+            cluster_dir, cluster_env, cluster_wf = make_case(
+                tmp, "cluster",
+                "[workflow]\n"
+                'name = "hookcheck-cluster"\n'
+                'version = "1.0.0"\n' + hooks + "\n"
+                "[[rules]]\n"
+                'name = "hello"\n'
+                'shell = "echo hi > out.txt"\n'
+                'output = ["out.txt"]\n',
+            )
+            cluster = subprocess.run(
+                [oxo, "cluster", "submit", "--backend", "slurm",
+                 "--dry-run", cluster_wf],
+                cwd=cluster_dir, env=cluster_env,
+                capture_output=True, text=True, timeout=120,
+            )
+            cluster_text = cluster.stdout + cluster.stderr
+            self.assertNotEqual(cluster.returncode, 0, cluster_text)
+            self.assertIn("on_complete", cluster_text)
+            self.assertIn("cluster path", cluster_text)
 
 
 if __name__ == "__main__":
