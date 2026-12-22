@@ -12,6 +12,8 @@ if ! SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/oxo-preserve-test.XXXXXX")"; then
 fi
 REAL_MKTEMP="$(command -v mktemp)"
 REAL_RM="$(command -v rm)"
+REAL_MV="$(command -v mv)"
+REAL_CHMOD="$(command -v chmod)"
 trap 'chmod -R u+rwX "$SANDBOX" 2>/dev/null || true; rm -rf "$SANDBOX"' EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -26,7 +28,7 @@ preserve_line=$(grep -nE '^[[:space:]]*preserve_outputs[[:space:]]' "$RUN" | hea
 [ -n "$preserve_line" ] || fail "test/run.sh does not call preserve_outputs"
 trap_line=$(grep -nE '^[[:space:]]*trap[[:space:]]+[^#]*EXIT' "$RUN" | head -1 | cut -d: -f1 || true)
 [ -n "$trap_line" ] || fail "test/run.sh has no EXIT trap restoring outputs"
-rm_line=$(grep -nE '^[[:space:]]*rm[[:space:]]+-rf[[:space:]].*(results|\.oxo-flow|logs|refs)' "$RUN" | head -1 | cut -d: -f1 || true)
+rm_line=$(grep -nE '^[[:space:]]*rm[[:space:]]+-rf[[:space:]].*(results|\.oxo-flow|logs)' "$RUN" | head -1 | cut -d: -f1 || true)
 [ -n "$rm_line" ] || fail "expected destructive cleanup line not found in test/run.sh"
 [ "$trap_line" -lt "$preserve_line" ] \
     || fail "EXIT trap (line $trap_line) must be armed before preserve_outputs (line $preserve_line)"
@@ -39,27 +41,25 @@ fi
 grep -qE 'restore_rc|restore_status' "$RUN" \
     || fail "test/run.sh does not capture restore_outputs failure status"
 
-# 2. Unit: preserve moves all four dirs out; restore brings originals back,
+# 2. Unit: preserve moves all three dirs out; restore brings originals back,
 #    removes test-generated files, and leaves no backup/staging directory.
-mkdir -p "$SANDBOX/repo/results/sub" "$SANDBOX/repo/.oxo-flow" "$SANDBOX/repo/logs" "$SANDBOX/repo/refs"
+mkdir -p "$SANDBOX/repo/results/sub" "$SANDBOX/repo/.oxo-flow" "$SANDBOX/repo/logs"
 printf 'keep-a\n' > "$SANDBOX/repo/results/sub/out.txt"
 printf 'keep-b\n' > "$SANDBOX/repo/.oxo-flow/state"
 printf 'keep-c\n' > "$SANDBOX/repo/logs/run.log"
-printf 'keep-d\n' > "$SANDBOX/repo/refs/index"
 (
     cd "$SANDBOX/repo"
     # shellcheck disable=SC1090
     source "$LIB"
-    preserve_outputs results .oxo-flow logs refs
-    [ ! -e results ] && [ ! -e .oxo-flow ] && [ ! -e logs ] && [ ! -e refs ] \
+    preserve_outputs results .oxo-flow logs
+    [ ! -e results ] && [ ! -e .oxo-flow ] && [ ! -e logs ] \
         || { echo "preserve did not move dirs aside" >&2; exit 1; }
-    mkdir -p results .oxo-flow logs refs
+    mkdir -p results .oxo-flow logs
     printf 'test\n' > results/new.txt
     restore_outputs
     [ "$(cat results/sub/out.txt)" = "keep-a" ] || { echo "results not restored" >&2; exit 1; }
     [ "$(cat .oxo-flow/state)" = "keep-b" ] || { echo ".oxo-flow not restored" >&2; exit 1; }
     [ "$(cat logs/run.log)" = "keep-c" ] || { echo "logs not restored" >&2; exit 1; }
-    [ "$(cat refs/index)" = "keep-d" ] || { echo "refs not restored" >&2; exit 1; }
     [ ! -e results/new.txt ] || { echo "test-generated output not removed" >&2; exit 1; }
     [ -z "$OXO_PRESERVE_BACKUP" ] || { echo "backup path not cleared" >&2; exit 1; }
 )
@@ -99,13 +99,44 @@ if find "$SANDBOX/nested/repo" -name '.oxo-restore.*' | grep -q .; then
     fail "nested restore staging directory left behind"
 fi
 
+# 2c. Leading-hyphen nested path components are preserved/restored without
+#     option parsing by mktemp/rm/mv (the staging template is prefixed ./).
+mkdir -p "$SANDBOX/hyphen/repo/-dir/results" "$SANDBOX/hyphen/repo/sub/-results"
+printf 'hyphen-a\n' > "$SANDBOX/hyphen/repo/-dir/results/orig.txt"
+printf 'hyphen-b\n' > "$SANDBOX/hyphen/repo/sub/-results/orig.txt"
+(
+    cd "$SANDBOX/hyphen/repo"
+    # shellcheck disable=SC1090
+    source "$LIB"
+    preserve_outputs -dir/results sub/-results
+    [ ! -e "./-dir/results" ] && [ ! -e "sub/-results" ] \
+        || { echo "leading-hyphen nested paths not moved" >&2; exit 1; }
+    mkdir -p -- -dir/results sub/-results
+    printf 'test-generated\n' > "./-dir/results/new.txt"
+    printf 'test-generated\n' > "sub/-results/new.txt"
+    restore_outputs
+    [ "$(cat "./-dir/results/orig.txt")" = "hyphen-a" ] \
+        || { echo "leading-hyphen parent path not restored" >&2; exit 1; }
+    [ "$(cat "sub/-results/orig.txt")" = "hyphen-b" ] \
+        || { echo "leading-hyphen child path not restored" >&2; exit 1; }
+    [ ! -e "./-dir/results/new.txt" ] && [ ! -e "sub/-results/new.txt" ] \
+        || { echo "leading-hyphen test output not removed" >&2; exit 1; }
+    [ -z "$OXO_PRESERVE_BACKUP" ] || { echo "hyphen backup path not cleared" >&2; exit 1; }
+)
+if find "$SANDBOX/hyphen" -maxdepth 2 -name '.oxo-test-backup.*' | grep -q .; then
+    fail "leading-hyphen backup directory left behind"
+fi
+if find "$SANDBOX/hyphen/repo" -name '.oxo-restore.*' | grep -q .; then
+    fail "leading-hyphen restore staging directory left behind"
+fi
+
 # 3. Missing paths are a no-op and leave no backup dir.
 mkdir -p "$SANDBOX/empty"
 (
     cd "$SANDBOX/empty"
     # shellcheck disable=SC1090
     source "$LIB"
-    preserve_outputs results .oxo-flow logs refs
+    preserve_outputs results .oxo-flow logs
     restore_outputs
     [ -z "$OXO_PRESERVE_BACKUP" ] || { echo "backup created for missing dirs" >&2; exit 1; }
 )
@@ -345,6 +376,75 @@ if find "$SANDBOX/copypartial/repo" -name '.oxo-restore.*' | grep -q .; then
     fail "restore staging directory left behind after partial-rm recovery"
 fi
 
+# 6b3. Real-command read-only parent: sibling backup creation and mv out of
+#      the read-only directory fail, so preserve falls back to a TMPDIR copy
+#      and rm fails partway through deleting writable contents. The complete
+#      backup must be retained/registered for recovery; restore while still
+#      read-only fails closed, and after restoring write permission succeeds.
+mkdir -p "$SANDBOX/ro-parent/repo/results/sub" \
+    "$SANDBOX/ro-parent/repo/results/locked" "$SANDBOX/ro-parent-tmp" \
+    "$SANDBOX/ro-parent-logs"
+printf 'ro-a\n' > "$SANDBOX/ro-parent/repo/results/a.txt"
+printf 'ro-b\n' > "$SANDBOX/ro-parent/repo/results/sub/b.txt"
+printf 'ro-locked\n' > "$SANDBOX/ro-parent/repo/results/locked/file.txt"
+chmod 0555 "$SANDBOX/ro-parent/repo/results/locked"
+chmod 0555 "$SANDBOX/ro-parent" "$SANDBOX/ro-parent/repo"
+if ( touch "$SANDBOX/ro-parent/repo/probe" ) 2>/dev/null; then
+    chmod 0755 "$SANDBOX/ro-parent/repo" "$SANDBOX/ro-parent"
+    note "running as root or mode bits ignored; read-only-parent partial-rm test skipped (deterministic 6b2 still ran)"
+else
+    set +e
+    (
+        cd "$SANDBOX/ro-parent/repo"
+        export TMPDIR="$SANDBOX/ro-parent-tmp"
+        # shellcheck disable=SC1090
+        source "$LIB"
+        preserve_outputs results 2>"$SANDBOX/ro-parent-logs/preserve.err"
+        preserve_rc=$?
+        [ "$preserve_rc" -ne 0 ] || { echo "preserve succeeded despite read-only parent" >&2; exit 10; }
+        [ -n "$OXO_PRESERVE_BACKUP" ] && [ -d "$OXO_PRESERVE_BACKUP" ] \
+            || { echo "backup not retained after read-only-parent partial rm" >&2; exit 11; }
+        case "$OXO_PRESERVE_BACKUP" in
+            "$SANDBOX/ro-parent-tmp"/oxo-test-backup.*) : ;;
+            *) echo "expected TMPDIR fallback backup, got $OXO_PRESERVE_BACKUP" >&2; exit 12 ;;
+        esac
+        [ "$(cat "$OXO_PRESERVE_BACKUP/results/a.txt")" = "ro-a" ] \
+            && [ "$(cat "$OXO_PRESERVE_BACKUP/results/sub/b.txt")" = "ro-b" ] \
+            && [ "$(cat "$OXO_PRESERVE_BACKUP/results/locked/file.txt")" = "ro-locked" ] \
+            || { echo "retained backup incomplete after read-only-parent partial rm" >&2; exit 13; }
+        grep -q "original may be partially modified" "$SANDBOX/ro-parent-logs/preserve.err" || exit 14
+        grep -q "backup is retained" "$SANDBOX/ro-parent-logs/preserve.err" || exit 15
+        grep -qF "$(basename "$OXO_PRESERVE_BACKUP")" "$SANDBOX/ro-parent-logs/preserve.err" || exit 16
+        restore_outputs 2>>"$SANDBOX/ro-parent-logs/restore.err"
+        restore_rc=$?
+        [ "$restore_rc" -ne 0 ] || { echo "restore unexpectedly succeeded on read-only parent" >&2; exit 17; }
+        [ -d "$OXO_PRESERVE_BACKUP" ] || { echo "backup deleted during failed read-only-parent restore" >&2; exit 18; }
+        chmod 0755 "$SANDBOX/ro-parent/repo"
+        restore_outputs 2>>"$SANDBOX/ro-parent-logs/restore.err"
+        [ "$(cat results/a.txt)" = "ro-a" ] \
+            && [ "$(cat results/sub/b.txt)" = "ro-b" ] \
+            && [ "$(cat results/locked/file.txt)" = "ro-locked" ] \
+            || { echo "restore after chmod did not recover outputs" >&2; exit 19; }
+        if find . -maxdepth 1 -name '.oxo-restore.*' | grep -q .; then
+            echo "restore staging left behind after combined read-only recovery" >&2; exit 21
+        fi
+        [ -z "$OXO_PRESERVE_BACKUP" ] || { echo "backup path not cleared after recovery" >&2; exit 20; }
+    )
+    ro_rc=$?
+    set -e
+    chmod 0755 "$SANDBOX/ro-parent/repo" "$SANDBOX/ro-parent" 2>/dev/null || true
+    [ "$ro_rc" -eq 0 ] || fail "read-only-parent partial-rm recovery failed (stage rc=$ro_rc)"
+    if find "$SANDBOX/ro-parent-tmp" -maxdepth 1 -name 'oxo-test-backup.*' | grep -q .; then
+        fail "TMPDIR backup left behind after read-only-parent recovery"
+    fi
+    if find "$SANDBOX/ro-parent" -maxdepth 1 -name '.oxo-test-backup.*' | grep -q .; then
+        fail "sibling backup left behind after read-only-parent recovery"
+    fi
+    if find "$SANDBOX/ro-parent/repo" -name '.oxo-restore.*' | grep -q .; then
+        fail "restore staging left behind after combined read-only-parent recovery"
+    fi
+fi
+
 # 6c. A failure on a later preserve path leaves earlier moved paths restorable:
 #     the caller restores them, the failing path stays untouched, and the
 #     backup is removed only after restoration succeeds.
@@ -568,6 +668,309 @@ set +e
 missing_rc=$?
 set -e
 [ "$missing_rc" -eq 0 ] || fail "missing backup entry was not handled fail-closed (stage rc=$missing_rc)"
+
+# 7e. Read-only preserved subdirectories: restore must still succeed after
+#     restoring outputs whose original directory modes are 0555, and the
+#     backup copy's read-only modes must not make run.sh report a failure.
+mkdir -p "$SANDBOX/readonly-sub/repo/results/locked"
+printf 'locked-data\n' > "$SANDBOX/readonly-sub/repo/results/locked/file.txt"
+chmod 0555 "$SANDBOX/readonly-sub/repo/results/locked"
+set +e
+(
+    cd "$SANDBOX/readonly-sub/repo"
+    # shellcheck disable=SC1090
+    source "$LIB"
+    preserve_outputs results
+    mkdir -p results
+    printf 'new\n' > results/new.txt
+    restore_outputs 2>"$SANDBOX/readonly-sub/err.txt"
+    restore_rc=$?
+    [ "$restore_rc" -eq 0 ] || { echo "restore with read-only preserved subdir returned $restore_rc" >&2; exit 10; }
+    [ "$(cat results/locked/file.txt)" = "locked-data" ] \
+        || { echo "read-only preserved subdir content not restored" >&2; exit 11; }
+    [ ! -e results/new.txt ] || { echo "test output not removed when restoring read-only subdir" >&2; exit 12; }
+    [ -z "$OXO_PRESERVE_BACKUP" ] || { echo "backup path not cleared after read-only-subdir restore" >&2; exit 13; }
+)
+readonly_sub_rc=$?
+set -e
+chmod 0755 "$SANDBOX/readonly-sub/repo/results/locked" 2>/dev/null || true
+[ "$readonly_sub_rc" -eq 0 ] || fail "read-only preserved subdir restore failed (stage rc=$readonly_sub_rc)"
+if find "$SANDBOX/readonly-sub" -maxdepth 2 -name '.oxo-test-backup.*' | grep -q .; then
+    fail "backup left behind after read-only-subdir restore"
+fi
+if find "$SANDBOX/readonly-sub/repo" -name '.oxo-restore.*' | grep -q .; then
+    fail "restore staging directory left behind after read-only-subdir restore"
+fi
+
+# 7f. Combined invariant: copy-fallback partial rm of a tree containing a
+#     read-only subdirectory must restore completely and leave no hidden
+#     .oxo-test-backup.* or .oxo-restore.* copies behind.
+mkdir -p "$SANDBOX/combined/repo/results/locked" "$SANDBOX/combined/bin"
+printf 'combined-other\n' > "$SANDBOX/combined/repo/results/other.txt"
+printf 'combined-locked\n' > "$SANDBOX/combined/repo/results/locked/file.txt"
+chmod 0555 "$SANDBOX/combined/repo/results/locked"
+cat > "$SANDBOX/combined/bin/mv" <<'EOF'
+#!/bin/sh
+echo "injected mv failure" >&2
+exit 1
+EOF
+cat > "$SANDBOX/combined/bin/rm" <<EOF
+#!/bin/sh
+last=""
+for arg in "\$@"; do
+    last="\$arg"
+done
+if [ "\$last" = "results" ]; then
+    "$REAL_RM" -f -- results/other.txt || exit 1
+    echo "injected partial rm failure leaving read-only subdir" >&2
+    exit 1
+fi
+exec "$REAL_RM" "\$@"
+EOF
+chmod +x "$SANDBOX/combined/bin/mv" "$SANDBOX/combined/bin/rm"
+set +e
+(
+    cd "$SANDBOX/combined/repo"
+    SAVED_PATH="$PATH"
+    export PATH="$SANDBOX/combined/bin:$PATH"
+    hash -r
+    # shellcheck disable=SC1090
+    source "$LIB"
+    preserve_outputs results 2>"$SANDBOX/combined/preserve.err"
+    preserve_rc=$?
+    [ "$preserve_rc" -ne 0 ] || { echo "combined preserve unexpectedly succeeded" >&2; exit 10; }
+    [ -n "$OXO_PRESERVE_BACKUP" ] && [ -d "$OXO_PRESERVE_BACKUP" ] \
+        || { echo "combined backup not retained" >&2; exit 11; }
+    [ "$(cat "$OXO_PRESERVE_BACKUP/results/other.txt")" = "combined-other" ] \
+        && [ "$(cat "$OXO_PRESERVE_BACKUP/results/locked/file.txt")" = "combined-locked" ] \
+        || { echo "combined backup incomplete" >&2; exit 12; }
+    [ ! -e results/other.txt ] && [ -d results/locked ] \
+        || { echo "expected partial original (other.txt removed, locked remaining)" >&2; exit 13; }
+    export PATH="$SAVED_PATH"
+    hash -r
+    restore_outputs 2>>"$SANDBOX/combined/preserve.err"
+    restore_rc=$?
+    [ "$restore_rc" -eq 0 ] || { echo "combined restore returned $restore_rc" >&2; cat "$SANDBOX/combined/preserve.err" >&2; exit 14; }
+    [ "$(cat results/other.txt)" = "combined-other" ] \
+        && [ "$(cat results/locked/file.txt)" = "combined-locked" ] \
+        || { echo "combined restore did not recover all content" >&2; exit 15; }
+    [ -z "$OXO_PRESERVE_BACKUP" ] || { echo "combined backup path not cleared" >&2; exit 16; }
+)
+combined_rc=$?
+set -e
+chmod -R u+rwX "$SANDBOX/combined/repo" 2>/dev/null || true
+[ "$combined_rc" -eq 0 ] || fail "combined partial-rm + read-only-subdir restore failed (stage rc=$combined_rc)"
+if find "$SANDBOX/combined" -maxdepth 2 -name '.oxo-test-backup.*' | grep -q .; then
+    fail "backup directory left behind after combined restore"
+fi
+if find "$SANDBOX/combined/repo" -name '.oxo-restore.*' | grep -q .; then
+    fail "restore staging directory left behind after combined restore"
+fi
+
+# 7g. Top-level read-only preserved path: on BSD/macOS mv rejects moving a
+#     0555 directory even with a writable parent, leaving a read-only target
+#     after copy-fallback partial rm. Restore must relax the discarded target
+#     enough to move it aside, restore the original copy (with its 0555 mode),
+#     clean all staging, and leave no hidden leftovers.
+mkdir -p "$SANDBOX/ro-top/repo/results/sub" "$SANDBOX/ro-top/bin"
+printf 'top-data\n' > "$SANDBOX/ro-top/repo/results/sub/f.txt"
+chmod 0555 "$SANDBOX/ro-top/repo/results"
+cat > "$SANDBOX/ro-top/bin/mv" <<EOF
+#!/bin/sh
+case "\$*" in
+    *.oxo-test-backup.*) echo "injected preserve mv failure" >&2; exit 1 ;;
+esac
+last=""
+for arg in "\$@"; do
+    last="\$arg"
+done
+case "\$last" in
+    *replaced)
+        if [ ! -w results ]; then
+            echo "injected read-only move-aside failure" >&2
+            exit 1
+        fi
+        ;;
+esac
+exec "$REAL_MV" "\$@"
+EOF
+chmod +x "$SANDBOX/ro-top/bin/mv"
+set +e
+(
+    cd "$SANDBOX/ro-top/repo"
+    SAVED_PATH="$PATH"
+    export PATH="$SANDBOX/ro-top/bin:$PATH"
+    hash -r
+    # shellcheck disable=SC1090
+    source "$LIB"
+    preserve_outputs results 2>"$SANDBOX/ro-top/err.txt"
+    preserve_rc=$?
+    [ "$preserve_rc" -ne 0 ] || { echo "top-level read-only preserve unexpectedly succeeded" >&2; exit 10; }
+    [ -n "$OXO_PRESERVE_BACKUP" ] && [ -d "$OXO_PRESERVE_BACKUP" ] \
+        || { echo "top-level read-only backup not retained" >&2; exit 11; }
+    [ "$(cat "$OXO_PRESERVE_BACKUP/results/sub/f.txt")" = "top-data" ] \
+        || { echo "top-level read-only backup incomplete" >&2; exit 12; }
+    restore_outputs 2>>"$SANDBOX/ro-top/err.txt"
+    restore_rc=$?
+    [ "$restore_rc" -eq 0 ] || { echo "top-level read-only restore returned $restore_rc" >&2; cat "$SANDBOX/ro-top/err.txt" >&2; exit 13; }
+    [ "$(cat results/sub/f.txt)" = "top-data" ] \
+        || { echo "top-level read-only content not restored" >&2; exit 14; }
+    [ -z "$OXO_PRESERVE_BACKUP" ] || { echo "top-level read-only backup path not cleared" >&2; exit 15; }
+)
+ro_top_rc=$?
+set -e
+chmod -R u+rwX "$SANDBOX/ro-top/repo" 2>/dev/null || true
+[ "$ro_top_rc" -eq 0 ] || fail "top-level read-only preserved path restore failed (stage rc=$ro_top_rc)"
+if find "$SANDBOX/ro-top" -maxdepth 2 -name '.oxo-test-backup.*' | grep -q .; then
+    fail "backup directory left behind after top-level read-only restore"
+fi
+if find "$SANDBOX/ro-top/repo" -name '.oxo-restore.*' | grep -q .; then
+    fail "restore staging directory left behind after top-level read-only restore"
+fi
+
+# 7h. If moving an existing target aside still fails after relaxing it, restore
+#     must fail closed, keep the complete backup, and remove its staging copy
+#     (including read-only contents) instead of leaking .oxo-restore.*.
+mkdir -p "$SANDBOX/aside-fail/repo/results/locked" "$SANDBOX/aside-fail/bin"
+printf 'aside-other\n' > "$SANDBOX/aside-fail/repo/results/other.txt"
+printf 'aside-locked\n' > "$SANDBOX/aside-fail/repo/results/locked/file.txt"
+chmod 0555 "$SANDBOX/aside-fail/repo/results/locked"
+cat > "$SANDBOX/aside-fail/bin/mv" <<EOF
+#!/bin/sh
+case "\$*" in
+    *.oxo-test-backup.*) echo "injected preserve mv failure" >&2; exit 1 ;;
+esac
+last=""
+for arg in "\$@"; do
+    last="\$arg"
+done
+case "\$last" in
+    *replaced)
+        if [ -f "$SANDBOX/aside-fail/fail-aside" ]; then
+            echo "injected move-aside failure" >&2
+            exit 1
+        fi
+        ;;
+esac
+exec "$REAL_MV" "\$@"
+EOF
+chmod +x "$SANDBOX/aside-fail/bin/mv"
+set +e
+(
+    cd "$SANDBOX/aside-fail/repo"
+    SAVED_PATH="$PATH"
+    export PATH="$SANDBOX/aside-fail/bin:$PATH"
+    hash -r
+    # shellcheck disable=SC1090
+    source "$LIB"
+    preserve_outputs results 2>"$SANDBOX/aside-fail/preserve.err"
+    preserve_rc=$?
+    [ "$preserve_rc" -ne 0 ] || { echo "aside-fail preserve unexpectedly succeeded" >&2; exit 10; }
+    [ -n "$OXO_PRESERVE_BACKUP" ] && [ -d "$OXO_PRESERVE_BACKUP" ] \
+        || { echo "aside-fail backup not retained" >&2; exit 11; }
+    : > "$SANDBOX/aside-fail/fail-aside"
+    restore_outputs 2>"$SANDBOX/aside-fail/restore.err"
+    restore_rc=$?
+    [ "$restore_rc" -ne 0 ] || { echo "aside-fail restore unexpectedly succeeded" >&2; exit 12; }
+    [ -n "$OXO_PRESERVE_BACKUP" ] && [ -d "$OXO_PRESERVE_BACKUP" ] \
+        || { echo "aside-fail backup deleted on failed move-aside" >&2; exit 13; }
+    [ "$(cat "$OXO_PRESERVE_BACKUP/results/other.txt")" = "aside-other" ] \
+        && [ "$(cat "$OXO_PRESERVE_BACKUP/results/locked/file.txt")" = "aside-locked" ] \
+        || { echo "aside-fail backup incomplete" >&2; exit 14; }
+    grep -q "could not move aside existing" "$SANDBOX/aside-fail/restore.err" || exit 15
+    if find . -maxdepth 1 -name '.oxo-restore.*' | grep -q .; then
+        echo "restore staging left behind after failed move-aside" >&2; exit 16
+    fi
+    rm -f "$SANDBOX/aside-fail/fail-aside"
+    restore_outputs 2>>"$SANDBOX/aside-fail/restore.err"
+    restore_rc=$?
+    [ "$restore_rc" -eq 0 ] || { echo "aside-fail retry restore returned $restore_rc" >&2; exit 17; }
+    [ "$(cat results/other.txt)" = "aside-other" ] \
+        && [ "$(cat results/locked/file.txt)" = "aside-locked" ] \
+        || { echo "aside-fail retry did not recover outputs" >&2; exit 18; }
+    [ -z "$OXO_PRESERVE_BACKUP" ] || exit 19
+)
+aside_fail_rc=$?
+set -e
+chmod -R u+rwX "$SANDBOX/aside-fail/repo" 2>/dev/null || true
+[ "$aside_fail_rc" -eq 0 ] || fail "move-aside failure staging cleanup failed (stage rc=$aside_fail_rc)"
+if find "$SANDBOX/aside-fail" -maxdepth 2 -name '.oxo-test-backup.*' | grep -q .; then
+    fail "backup left behind after aside-fail retry"
+fi
+if find "$SANDBOX/aside-fail/repo" -name '.oxo-restore.*' | grep -q .; then
+    fail "restore staging left behind after aside-fail retry"
+fi
+
+# 7i. Deterministic no-chmod regression probe (mode-independent): a rm shim
+#     refuses to remove the displaced target copy until the helper has attempted
+#     to relax it with chmod, so the relax+retry hardening is executed even on
+#     hosts that ignore mode bits (root, mode-ignoring filesystems). Removing
+#     the relax logic from _oxo_preserve_remove_tree must make this fail.
+mkdir -p "$SANDBOX/chmod-probe/repo/results/locked" "$SANDBOX/chmod-probe/bin"
+printf 'probe-other\n' > "$SANDBOX/chmod-probe/repo/results/other.txt"
+printf 'probe-locked\n' > "$SANDBOX/chmod-probe/repo/results/locked/file.txt"
+chmod 0555 "$SANDBOX/chmod-probe/repo/results/locked" 2>/dev/null || true
+: > "$SANDBOX/chmod-probe/chmod.log"
+cat > "$SANDBOX/chmod-probe/bin/chmod" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$SANDBOX/chmod-probe/chmod.log"
+exec "$REAL_CHMOD" "\$@"
+EOF
+cat > "$SANDBOX/chmod-probe/bin/rm" <<EOF
+#!/bin/sh
+last=""
+for arg in "\$@"; do
+    last="\$arg"
+done
+case "\$last" in
+    *replaced)
+        if ! grep -q "u+rwX" "$SANDBOX/chmod-probe/chmod.log"; then
+            echo "injected rm failure before relax" >&2
+            exit 1
+        fi
+        ;;
+esac
+exec "$REAL_RM" "\$@"
+EOF
+chmod +x "$SANDBOX/chmod-probe/bin/chmod" "$SANDBOX/chmod-probe/bin/rm"
+set +e
+(
+    cd "$SANDBOX/chmod-probe/repo"
+    SAVED_PATH="$PATH"
+    export PATH="$SANDBOX/chmod-probe/bin:$PATH"
+    hash -r
+    # shellcheck disable=SC1090
+    source "$LIB"
+    preserve_outputs results
+    mkdir -p results/locked
+    printf 'new\n' > results/new.txt
+    printf 'new\n' > results/locked/new.txt
+    set +e
+    restore_outputs 2>"$SANDBOX/chmod-probe/err.txt"
+    restore_rc=$?
+    set -e
+    export PATH="$SAVED_PATH"
+    hash -r
+    [ "$restore_rc" -eq 0 ] || { echo "chmod-probe restore returned $restore_rc" >&2; cat "$SANDBOX/chmod-probe/err.txt" >&2; exit 10; }
+    [ "$(cat results/other.txt)" = "probe-other" ] \
+        && [ "$(cat results/locked/file.txt)" = "probe-locked" ] \
+        || { echo "chmod-probe content not restored" >&2; exit 11; }
+    [ ! -e results/new.txt ] && [ ! -e results/locked/new.txt ] \
+        || { echo "chmod-probe test outputs not removed" >&2; exit 12; }
+    [ -z "$OXO_PRESERVE_BACKUP" ] || { echo "chmod-probe backup path not cleared" >&2; exit 13; }
+    grep -q "u+rwX" "$SANDBOX/chmod-probe/chmod.log" \
+        || { echo "helper did not relax the displaced tree via chmod before rm retry" >&2; exit 14; }
+)
+chmod_probe_rc=$?
+set -e
+chmod -R u+rwX "$SANDBOX/chmod-probe/repo" 2>/dev/null || true
+[ "$chmod_probe_rc" -eq 0 ] || fail "deterministic no-chmod probe failed (stage rc=$chmod_probe_rc)"
+if find "$SANDBOX/chmod-probe" -maxdepth 2 -name '.oxo-test-backup.*' | grep -q .; then
+    fail "backup left behind after chmod probe"
+fi
+if find "$SANDBOX/chmod-probe/repo" -name '.oxo-restore.*' | grep -q .; then
+    fail "restore staging left behind after chmod probe"
+fi
 
 # 8. Bash 3.2 + `set -u`: an empty OXO_PRESERVE_PATHS array must not abort
 #    cleanup, and an empty backup directory must be removed on restore.
