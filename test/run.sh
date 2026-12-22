@@ -6,10 +6,21 @@ cd "$(dirname "$0")/.."
 OXO=${OXO:-oxo-flow}
 export OXO
 
-tmpdir=$(mktemp -d)
-trap 'rm -rf "$tmpdir"' EXIT
 # Fresh state: engine's freshness gate skips rules whose outputs already
 # exist; results/ and .oxo-flow are gitignored leftovers from live runs.
+# Back up any pre-existing user outputs first and restore them on exit.
+source test/lib_preserve.sh
+tmpdir=$(mktemp -d)
+cleanup_on_exit() {
+    local rc=$?
+    restore_outputs || true
+    rm -rf "$tmpdir" || true
+    exit "$rc"
+}
+trap cleanup_on_exit EXIT
+preserve_outputs results .oxo-flow logs
+echo "==> Output preservation safety checks"
+bash test/preserve_outputs_test.sh
 rm -rf results .oxo-flow logs
 
 fail_if_match() {  # <pattern> <file>: fail when pattern is present
