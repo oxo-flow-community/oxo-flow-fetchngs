@@ -55,9 +55,9 @@ if grep -nE '^[[:space:]]*localrule[[:space:]]*=[[:space:]]*true' main.oxoflow; 
     exit 1
 fi
 
-echo "==> no lifecycle hooks (engine 0.36 rejects them on the cluster path, #1599)"
+echo "==> no lifecycle hooks (standalone cluster submit rejects them; local run and run --profile execute them)"
 if grep -nE '^[[:space:]]*(on_complete|on_error|on_success|on_failure|pre_exec)[[:space:]]*=' main.oxoflow; then
-    echo "lifecycle/exec hook found; remove it or wait for cluster hook support (Traitome/oxo-flow#1599)" >&2
+    echo "lifecycle/exec hook found; remove it so standalone cluster submit remains accepted" >&2
     exit 1
 fi
 

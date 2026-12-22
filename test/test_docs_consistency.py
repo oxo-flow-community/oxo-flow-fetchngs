@@ -237,55 +237,77 @@ class ReadmeSelectionScopeTest(unittest.TestCase):
 class ReadmeLifecycleHookAccuracyTest(unittest.TestCase):
     @staticmethod
     def _flat(text):
-        # Drop leading shell/TOML comment markers so a phrase wrapped across
-        # commented lines (main.oxoflow, pipeline_completion.sh) stays
-        # contiguous; markdown/code prose is otherwise unaffected.
-        uncommented = re.sub(r"(?m)^\s*#\s*", "", text)
+        # Drop leading comment markers and inline-code backticks so a phrase
+        # wrapped across commented/formatted lines stays contiguous.
+        uncommented = re.sub(r"(?m)^\s*#\s*", "", text).replace("`", "")
         return " ".join(uncommented.split())
 
-    def test_lifecycle_hook_limitation_is_scoped_to_cluster_path(self):
+    def test_lifecycle_hook_docs_scope_rejection_to_cluster_submit(self):
         completion = _section(
             README_TEXT, r"^### Completion notifications.*$"
         )
         flat_completion = self._flat(completion)
-        self.assertIn("engine's cluster path rejects", flat_completion)
         self.assertIn("on_complete", flat_completion)
         self.assertIn("on_error", flat_completion)
-        flat_readme = self._flat(README_TEXT)
-        self.assertNotRegex(
-            flat_readme,
-            r"(?i)lifecycle hooks are unavailable|"
-            r"does not support the `?\[workflow\]",
+        self.assertRegex(
+            flat_completion,
+            r"standalone oxo-flow cluster submit rejects workflow "
+            r"lifecycle hooks",
         )
-        for label, text in (
+        self.assertIn("run --profile", flat_completion)
+        self.assertIn("execute", flat_completion)
+        self.assertNotRegex(
+            flat_completion,
+            r"(?i)cluster path rejects (?:workflow )?lifecycle hooks|"
+            r"lifecycle hooks are unavailable|"
+            r"does not support .*lifecycle hooks",
+        )
+        files = (
             ("README.md", README_TEXT),
             ("PORTING.md", PORTING_TEXT),
             ("main.oxoflow", MAIN_TEXT),
             ("scripts/pipeline_completion.sh", PIPELINE_COMPLETION_TEXT),
-        ):
+            ("test/run.sh", RUN_SH_TEXT),
+        )
+        accepted = (
+            "standalone cluster submit rejects",
+            "standalone oxo-flow cluster submit rejects",
+        )
+        for label, text in files:
             flat = self._flat(text)
+            self.assertTrue(
+                any(phrase in flat for phrase in accepted),
+                "%s should state that standalone cluster submit rejects "
+                "workflow lifecycle hooks" % label,
+            )
             self.assertIn(
-                "cluster path rejects workflow lifecycle hooks", flat,
-                "%s should scope the lifecycle-hook limitation to the "
-                "cluster path" % label,
+                "run --profile", flat,
+                "%s should mention that run --profile executes hooks if "
+                "declared" % label,
             )
             self.assertNotRegex(
                 flat,
-                r"(?i)lifecycle hooks are unavailable|"
+                r"(?i)cluster path rejects workflow lifecycle hooks|"
+                r"engine's cluster path rejects|"
+                r"lifecycle hooks are unavailable|"
                 r"does not support .*lifecycle hooks",
-                "%s should not claim engine-wide lack of lifecycle hooks" % label,
+                "%s should not claim the engine or cluster path lacks "
+                "lifecycle hooks" % label,
+            )
+            self.assertNotIn(
+                "#1599", text, "%s has an internal issue reference" % label
             )
         flat_main = self._flat(MAIN_TEXT)
         self.assertGreaterEqual(
-            flat_main.count("cluster path rejects"), 2,
-            "both main.oxoflow lifecycle-hook comments should mention the "
-            "cluster path",
+            flat_main.count("standalone cluster submit rejects"), 2,
+            "both main.oxoflow lifecycle-hook comments should name "
+            "standalone cluster submit",
         )
         flat_porting = self._flat(PORTING_TEXT)
         self.assertIn("on_complete", flat_porting)
         self.assertIn("on_error", flat_porting)
 
-    def test_engine_executes_hooks_locally_and_rejects_them_on_cluster_path(self):
+    def test_engine_runs_hooks_on_run_and_profile_and_rejects_cluster_submit(self):
         configured = os.environ.get("OXO") or "oxo-flow"
         oxo = shutil.which(configured)
         if not oxo and os.path.exists(configured):
@@ -311,16 +333,18 @@ class ReadmeLifecycleHookAccuracyTest(unittest.TestCase):
             'on_complete = "echo COMPLETE > done.marker"\n'
             'on_error = "echo ERROR > err.marker"\n'
         )
+        success_rule = (
+            "[[rules]]\n"
+            'name = "hello"\n'
+            'shell = "echo hi > out.txt"\n'
+            'output = ["out.txt"]\n'
+        )
         with tempfile.TemporaryDirectory() as tmp:
             ok_dir, ok_env, ok_wf = make_case(
                 tmp, "ok",
                 "[workflow]\n"
                 'name = "hookcheck"\n'
-                'version = "1.0.0"\n' + hooks + "\n"
-                "[[rules]]\n"
-                'name = "hello"\n'
-                'shell = "echo hi > out.txt"\n'
-                'output = ["out.txt"]\n',
+                'version = "1.0.0"\n' + hooks + "\n" + success_rule,
             )
             validate = subprocess.run(
                 [oxo, "validate", ok_wf], cwd=ok_dir, env=ok_env,
@@ -358,15 +382,62 @@ class ReadmeLifecycleHookAccuracyTest(unittest.TestCase):
             with open(os.path.join(fail_dir, "err.marker"), encoding="utf-8") as fin:
                 self.assertEqual(fin.read().strip(), "ERROR")
 
+            # run --profile is a cluster path that supports lifecycle hooks:
+            # accept the workflow at dry-run and execute on_error when the
+            # injected sbatch failure aborts the submit.
+            profile_dir, profile_env, profile_wf = make_case(
+                tmp, "profile",
+                "[workflow]\n"
+                'name = "hookcheck-profile"\n'
+                'version = "1.0.0"\n' + hooks + "\n" + success_rule,
+            )
+            os.makedirs(os.path.join(profile_dir, "profiles"))
+            with open(
+                os.path.join(profile_dir, "profiles", "slurm.toml"),
+                "w", encoding="utf-8",
+            ) as fout:
+                fout.write(
+                    '[cluster]\nbackend = "slurm"\npartition = "test"\n'
+                )
+            stub_bin = os.path.join(profile_dir, "bin")
+            os.makedirs(stub_bin)
+            sbatch = os.path.join(stub_bin, "sbatch")
+            with open(sbatch, "w", encoding="utf-8") as fout:
+                fout.write(
+                    '#!/bin/sh\necho "injected sbatch failure" >&2\nexit 1\n'
+                )
+            os.chmod(sbatch, 0o755)
+            profile_env["PATH"] = stub_bin + os.pathsep + profile_env["PATH"]
+            profile_dry = subprocess.run(
+                [oxo, "dry-run", profile_wf, "--profile", "slurm"],
+                cwd=profile_dir, env=profile_env,
+                capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(
+                profile_dry.returncode, 0,
+                profile_dry.stdout + profile_dry.stderr,
+            )
+            profile_run = subprocess.run(
+                [oxo, "run", profile_wf, "--profile", "slurm",
+                 "--skip-env-setup"],
+                cwd=profile_dir, env=profile_env,
+                capture_output=True, text=True, timeout=120,
+            )
+            self.assertNotEqual(
+                profile_run.returncode, 0,
+                profile_run.stdout + profile_run.stderr,
+            )
+            with open(
+                os.path.join(profile_dir, "err.marker"), encoding="utf-8"
+            ) as fin:
+                self.assertEqual(fin.read().strip(), "ERROR")
+
+            # Standalone cluster submit rejects workflow lifecycle hooks.
             cluster_dir, cluster_env, cluster_wf = make_case(
                 tmp, "cluster",
                 "[workflow]\n"
                 'name = "hookcheck-cluster"\n'
-                'version = "1.0.0"\n' + hooks + "\n"
-                "[[rules]]\n"
-                'name = "hello"\n'
-                'shell = "echo hi > out.txt"\n'
-                'output = ["out.txt"]\n',
+                'version = "1.0.0"\n' + hooks + "\n" + success_rule,
             )
             cluster = subprocess.run(
                 [oxo, "cluster", "submit", "--backend", "slurm",
@@ -377,7 +448,8 @@ class ReadmeLifecycleHookAccuracyTest(unittest.TestCase):
             cluster_text = cluster.stdout + cluster.stderr
             self.assertNotEqual(cluster.returncode, 0, cluster_text)
             self.assertIn("on_complete", cluster_text)
-            self.assertIn("cluster path", cluster_text)
+            self.assertIn("cluster submit", cluster_text)
+            self.assertIn("not supported", cluster_text)
 
 
 if __name__ == "__main__":

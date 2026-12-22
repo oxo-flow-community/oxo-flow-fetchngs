@@ -11,6 +11,7 @@ if ! SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/oxo-preserve-test.XXXXXX")"; then
     exit 1
 fi
 REAL_MKTEMP="$(command -v mktemp)"
+REAL_RM="$(command -v rm)"
 trap 'chmod -R u+rwX "$SANDBOX" 2>/dev/null || true; rm -rf "$SANDBOX"' EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -228,8 +229,9 @@ if find "$SANDBOX/nobackup" -maxdepth 2 -name '.oxo-test-backup.*' | grep -q .; 
     fail "backup directory left behind after backup failure"
 fi
 
-# 6b. Copy-fallback failure to remove the original must also fail closed and
-#     leave the original in place (deterministic mv/rm failure wrappers).
+# 6b. Copy-fallback failure to remove the original must fail closed: keep the
+#     complete backup for recovery, report that the original may be partially
+#     modified, and leave originals untouched when rm fails before deleting.
 mkdir -p "$SANDBOX/copyfail/repo/results" "$SANDBOX/copyfail/bin"
 printf 'keep-copyfail\n' > "$SANDBOX/copyfail/repo/results/orig.txt"
 cat > "$SANDBOX/copyfail/bin/mv" <<'EOF'
@@ -257,8 +259,91 @@ set -e
 [ "$copyfail_rc" -ne 0 ] || fail "preserve_outputs succeeded despite copy-fallback rm failure"
 [ "$(cat "$SANDBOX/copyfail/repo/results/orig.txt")" = "keep-copyfail" ] \
     || fail "copy-fallback rm failure deleted/changed original"
-grep -q "could not remove it before test cleanup" "$SANDBOX/copyfail/err.txt" \
+grep -q "could not remove the original" "$SANDBOX/copyfail/err.txt" \
     || fail "copy-fallback rm failure diagnostic missing"
+grep -q "original may be partially modified" "$SANDBOX/copyfail/err.txt" \
+    || fail "copy-fallback rm failure did not report possible partial modification"
+grep -q "backup is retained" "$SANDBOX/copyfail/err.txt" \
+    || fail "copy-fallback rm failure did not report retained backup"
+backup_copyfail=$(find "$SANDBOX/copyfail" -maxdepth 1 -name '.oxo-test-backup.*' | head -1)
+[ -n "$backup_copyfail" ] && [ -d "$backup_copyfail" ] \
+    || fail "copy-fallback rm failure did not retain backup directory"
+[ "$(cat "$backup_copyfail/results/orig.txt")" = "keep-copyfail" ] \
+    || fail "retained copy-fallback backup is incomplete"
+grep -qF "$(basename "$backup_copyfail")" "$SANDBOX/copyfail/err.txt" \
+    || fail "copy-fallback rm failure did not report retained backup path"
+
+# 6b2. Partial rm failure in the copy fallback (rm deletes some original files
+#      then exits nonzero) must never delete the complete backup: report the
+#      possible partial modification, keep the backup recoverable, and allow
+#      restore_outputs to recover the removed files.
+mkdir -p "$SANDBOX/copypartial/repo/results/sub" "$SANDBOX/copypartial/bin"
+printf 'keep-a\n' > "$SANDBOX/copypartial/repo/results/a.txt"
+printf 'keep-b\n' > "$SANDBOX/copypartial/repo/results/sub/b.txt"
+cat > "$SANDBOX/copypartial/bin/mv" <<'EOF'
+#!/bin/sh
+echo "injected mv failure" >&2
+exit 1
+EOF
+cat > "$SANDBOX/copypartial/bin/rm" <<EOF
+#!/bin/sh
+last=""
+for arg in "\$@"; do
+    last="\$arg"
+done
+if [ "\$last" = "results" ]; then
+    if [ -f results/a.txt ]; then
+        "$REAL_RM" -f -- results/a.txt || exit 1
+    fi
+    echo "injected partial rm failure" >&2
+    exit 1
+fi
+exec "$REAL_RM" "\$@"
+EOF
+chmod +x "$SANDBOX/copypartial/bin/mv" "$SANDBOX/copypartial/bin/rm"
+set +e
+(
+    cd "$SANDBOX/copypartial/repo"
+    SAVED_PATH="$PATH"
+    export PATH="$SANDBOX/copypartial/bin:$PATH"
+    hash -r
+    # shellcheck disable=SC1090
+    source "$LIB"
+    preserve_outputs results 2>"$SANDBOX/copypartial/err.txt"
+    preserve_rc=$?
+    [ "$preserve_rc" -ne 0 ] || { echo "preserve_outputs succeeded despite partial rm failure" >&2; exit 10; }
+    [ ! -e results/a.txt ] || { echo "injected partial rm did not delete a.txt" >&2; exit 11; }
+    [ -d results/sub ] && [ "$(cat results/sub/b.txt)" = "keep-b" ] \
+        || { echo "partial rm did not leave the expected partial original" >&2; exit 12; }
+    [ -n "$OXO_PRESERVE_BACKUP" ] && [ -d "$OXO_PRESERVE_BACKUP" ] \
+        || { echo "backup directory was not retained after partial rm failure" >&2; exit 13; }
+    [ "$(cat "$OXO_PRESERVE_BACKUP/results/a.txt")" = "keep-a" ] \
+        && [ "$(cat "$OXO_PRESERVE_BACKUP/results/sub/b.txt")" = "keep-b" ] \
+        || { echo "retained backup is incomplete after partial rm failure" >&2; exit 14; }
+    grep -q "original may be partially modified" "$SANDBOX/copypartial/err.txt" \
+        || { echo "partial rm failure did not report possible partial modification" >&2; exit 15; }
+    grep -q "backup is retained" "$SANDBOX/copypartial/err.txt" \
+        || { echo "partial rm failure did not report retained backup" >&2; exit 16; }
+    grep -qF "$(basename "$OXO_PRESERVE_BACKUP")" "$SANDBOX/copypartial/err.txt" \
+        || { echo "partial rm failure did not report retained backup path" >&2; exit 17; }
+    export PATH="$SAVED_PATH"
+    hash -r
+    restore_outputs 2>>"$SANDBOX/copypartial/err.txt"
+    [ "$(cat results/a.txt)" = "keep-a" ] \
+        && [ "$(cat results/sub/b.txt)" = "keep-b" ] \
+        || { echo "restore_outputs did not recover files after partial rm failure" >&2; exit 18; }
+    [ -z "$OXO_PRESERVE_BACKUP" ] \
+        || { echo "backup path not cleared after successful recovery" >&2; exit 19; }
+)
+copypartial_rc=$?
+set -e
+[ "$copypartial_rc" -eq 0 ] || fail "partial-rm copy-fallback recovery failed (stage rc=$copypartial_rc)"
+if find "$SANDBOX/copypartial" -maxdepth 2 -name '.oxo-test-backup.*' | grep -q .; then
+    fail "backup directory left behind after partial-rm recovery"
+fi
+if find "$SANDBOX/copypartial/repo" -name '.oxo-restore.*' | grep -q .; then
+    fail "restore staging directory left behind after partial-rm recovery"
+fi
 
 # 6c. A failure on a later preserve path leaves earlier moved paths restorable:
 #     the caller restores them, the failing path stays untouched, and the

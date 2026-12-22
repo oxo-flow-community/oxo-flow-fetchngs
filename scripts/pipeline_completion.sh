@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Completion notification for the PIPELINE_COMPLETION port
 # (nf-core/fetchngs 2.0.0 workflow.onComplete + workflow.onError). The
-# [workflow] on_complete / on_error hooks are not declared because the
-# engine's cluster path rejects workflow lifecycle hooks; this script is
-# retained for when cluster-path hooks are supported and is covered by
-# test/run.sh via direct invocation:
+# [workflow] on_complete / on_error hooks are not declared because standalone
+# `oxo-flow cluster submit` rejects workflow lifecycle hooks (local `run` and
+# `run --profile` execute them if declared); this script is retained for
+# when hooks can be declared without breaking cluster-submit compatibility
+# and is covered by test/run.sh via direct invocation:
 #   - status        completed | failed
 #   - email         completion summary recipient (config.email)
 #   - email_on_fail failure summary recipient (config.email_on_fail)

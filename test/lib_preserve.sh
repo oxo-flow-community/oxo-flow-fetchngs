@@ -97,8 +97,12 @@ preserve_outputs() {
             :
         elif cp -a -- "$p" "$dest" 2>/dev/null; then
             if ! rm -rf -- "$p"; then
-                echo "ERROR: backed up existing '$p' but could not remove it before test cleanup; original left intact" >&2
-                rm -rf -- "$dest" 2>/dev/null || true
+                # Never delete the backup copy here: rm may have partially
+                # deleted the original before failing, so the backup is the
+                # only complete copy. Mark the path preserved so restore_outputs
+                # can recover it (and fail closed if restoration also fails).
+                OXO_PRESERVE_PATHS+=("$rel")
+                echo "ERROR: backed up existing '$p' to '$dest' but could not remove the original; the original may be partially modified. The complete backup is retained at: $OXO_PRESERVE_BACKUP" >&2
                 return 1
             fi
         else
