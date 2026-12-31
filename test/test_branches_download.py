@@ -312,6 +312,88 @@ class FtpBranchTest(unittest.TestCase):
             # rule completed (header only), clearing the stale sentinel.
             self.assertEqual(T.read_calls(tmp, "wget"), [])
 
+    def test_ftp_fasp_only_row_fails_loudly_and_mutation(self):
+        # Upstream's `branch` closure sends a run with a fasp link
+        # (fastq_aspera) but no FTP link (fastq_1) to the FTP arm under
+        # download_method = 'ftp' and passes an empty fastq_1 to
+        # SRA_FASTQ_FTP, which fails on the missing URL. The per-run
+        # sra-tools fallback only takes runs with neither link. The port
+        # must fail loudly instead of skipping the row with a warning while
+        # the samplesheet points at nonexistent local FastQs.
+        cmd = T.debug_commands()["sra_fastq_ftp_sra_SRR9984183"]
+        rows = [
+            T.download_row(
+                id="SRX1_SRR1", run_accession="SRR1",
+                fastq_1="ftp://example/SRR1.fastq.gz",
+                md5_1=T.md5_hex(T.payload_for("ftp://example/SRR1.fastq.gz")),
+                single_end="true",
+            ),
+            T.download_row(
+                id="SRX2_SRR2", run_accession="SRR2",
+                fastq_1="",
+                fastq_aspera="fasp.example:/v/SRR2_1.fastq.gz;fasp.example:/v/SRR2_2.fastq.gz",
+                single_end="false",
+            ),
+        ]
+        for label, edits in (("fallback-on", ()), ("fallback-off", T.EDITS_NOFALLBACK)):
+            with self.subTest(label=label), T.test_workdir() as tmp:
+                T.write_stub(tmp / "bin", "wget", WGET_STUB)
+                T.write_runinfo_owned(tmp, "SRR9984183", rows, T.DOWNLOAD_HEADER)
+                manifest = (tmp / "results" / "ngs" / "manifests" /
+                            "SRR9984183.sra_fastq_ftp.tsv")
+                manifest.parent.mkdir(parents=True, exist_ok=True)
+                manifest.write_text("STALE\n", encoding="utf-8")
+                result = T.run_rule(
+                    tmp, T.debug_commands(edits)["sra_fastq_ftp_sra_SRR9984183"])
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("SRR2 has no FTP link (fastq_1)", result.stderr)
+                self.assertIn("fastq_aspera", result.stderr)
+                self.assertIn("download_method = 'aspera'", result.stderr)
+                # Fail before any download; no partial state or stale manifest.
+                self.assertEqual(T.read_calls(tmp, "wget"), [])
+                self.assertFalse(manifest.exists())
+                self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
+                fastq = tmp / "results" / "ngs" / "fastq"
+                self.assertEqual(list(fastq.glob("*.fastq.gz")), [])
+
+        # Mutation self-test: removing the pre-scan guard restores the old
+        # silent-skip behavior (exit 0, warning, no FastQs, header-only
+        # manifest), so the test above catches the defect.
+        start = T.MAIN_TEXT.index(
+            "# Upstream's `branch` closure classifies a run with a fasp link")
+        end = T.MAIN_TEXT.index(
+            "# One row per run: download each FastQ file", start)
+        guard = T.MAIN_TEXT[start:end]
+        self.assertIn("has no FTP link (fastq_1) but has a fasp link", guard)
+        mutated = T.debug_commands_mutated([(guard, "")])[
+            "sra_fastq_ftp_sra_SRR9984183"]
+        with T.test_workdir() as tmp:
+            T.write_stub(tmp / "bin", "wget", WGET_STUB)
+            T.write_runinfo_owned(tmp, "SRR9984183", rows, T.DOWNLOAD_HEADER)
+            result = T.run_rule(tmp, mutated)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("no FTP/fasp link for SRX2_SRR2", result.stderr)
+            self.assertNotIn("fastq_aspera", result.stderr)
+            manifest = (tmp / "results" / "ngs" / "manifests" /
+                        "SRR9984183.sra_fastq_ftp.tsv")
+            manifest_rows = manifest.read_text().splitlines()
+            self.assertEqual(manifest_rows[:3], [
+                "# fetchngs download manifest v1",
+                "# sample\tSRR9984183",
+                "path\tbytes\tintegrity",
+            ])
+            self.assertEqual(len(manifest_rows), 4)
+            self.assertTrue(
+                manifest_rows[3].startswith("ngs/fastq/SRX1_SRR1.fastq.gz\t"))
+            self.assertNotIn("SRR2", manifest.read_text())
+            # Only the valid FTP row downloaded; SRR2 silently absent.
+            self.assertEqual(len(T.read_calls(tmp, "wget")), 1)
+            fastq = tmp / "results" / "ngs" / "fastq"
+            self.assertEqual(
+                sorted(p.name for p in fastq.glob("*.fastq.gz")),
+                ["SRX1_SRR1.fastq.gz"],
+            )
+
     def test_ftp_aspera_fallback_partitions_rows_and_uses_sample_names(self):
         cmds = T.debug_commands(T.EDITS_ASPERA)
         cmd = cmds["sra_fastq_ftp_aspera_fallback_sra_SRR9984183"]
@@ -355,10 +437,13 @@ class FtpBranchTest(unittest.TestCase):
             manifest = (tmp / "results" / "ngs" / "manifests" /
                         "SRR9984183.sra_fastq_ftp_aspera_fallback.tsv")
             manifest_rows = manifest.read_text().splitlines()
-            self.assertEqual(manifest_rows[:2], [
-                "# fetchngs download manifest v1", "path\tbytes\tintegrity"])
+            self.assertEqual(manifest_rows[:3], [
+                "# fetchngs download manifest v1",
+                "# sample\tSRR9984183",
+                "path\tbytes\tintegrity",
+            ])
             self.assertEqual(
-                [line.split("\t") for line in manifest_rows[2:]],
+                [line.split("\t") for line in manifest_rows[3:]],
                 [
                     ["ngs/fastq/CUSTOM2_1.fastq.gz", str(len(T.payload_for(url1))),
                      "md5:" + T.md5_hex(T.payload_for(url1))],
@@ -491,7 +576,7 @@ class PrefetchBranchTest(unittest.TestCase):
         ):
             T.write_stub(tmp / "bin", name, body)
 
-    def write_rows(self, tmp):
+    def write_rows(self, tmp, with_fasp=False):
         rows = [
             T.download_row(id="SRX1_SRR1", run_accession="SRR1", fastq_1="", fastq_aspera=""),
             T.download_row(
@@ -499,6 +584,15 @@ class PrefetchBranchTest(unittest.TestCase):
                 fastq_1="ftp://example/SRR2.fastq.gz", single_end="true",
             ),
         ]
+        if with_fasp:
+            # fasp-only row: upstream's branch keeps it on the FTP arm under
+            # download_method = 'ftp'; the per-run sra-tools fallback (and
+            # its prefetch filter) must not take it.
+            rows.append(T.download_row(
+                id="SRX3_SRR3", run_accession="SRR3",
+                fastq_1="", fastq_aspera="fasp.example:/v/SRR3.fastq.gz",
+                single_end="true",
+            ))
         header = ["id", "run_accession", "fastq_1", "fastq_2", "fastq_aspera", "single_end"]
         T.write_runinfo_owned(tmp, "SRR9984183", rows, header)
 
@@ -538,7 +632,7 @@ class PrefetchBranchTest(unittest.TestCase):
         valid = T.md5_hex(b"SRA-DATA")
         with T.test_workdir() as tmp:
             self.install_stubs(tmp)
-            self.write_rows(tmp)
+            self.write_rows(tmp, with_fasp=True)
             result = T.run_rule(tmp, cmd, {"VALID_MD5": valid})
             self.assertEqual(result.returncode, 0, result.stderr)
             prefetch = T.read_calls(tmp, "prefetch")
@@ -557,7 +651,7 @@ class PrefetchBranchTest(unittest.TestCase):
         # and a stale completion manifest is removed.
         with T.test_workdir() as tmp:
             self.install_stubs(tmp)
-            self.write_rows(tmp)
+            self.write_rows(tmp, with_fasp=True)
             manifest = tmp / "results" / "ngs" / "manifests" / "SRR9984183.sra_prefetch_fallback.tsv"
             manifest.parent.mkdir(parents=True, exist_ok=True)
             manifest.write_text("STALE\n", encoding="utf-8")
@@ -571,7 +665,7 @@ class PrefetchBranchTest(unittest.TestCase):
         # the vdb-validate integrity token.
         with T.test_workdir() as tmp:
             self.install_stubs(tmp)
-            self.write_rows(tmp)
+            self.write_rows(tmp, with_fasp=True)
             result = T.run_rule(tmp, cmd, {"VDB_OUTPUT": "checksums ok"})
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(T.read_calls(tmp, "curl"), [])

@@ -9,8 +9,10 @@
 # contract, so new branches live here instead (same pattern as
 # sra_prefetch_runs.sh / sra_fastq_sratools_runs.sh).
 #
-# Usage: sra_fastq_ftp_aspera_runs.sh --manifest <manifest.tsv> \
+# Usage: sra_fastq_ftp_aspera_runs.sh --sample <sample> --manifest <manifest.tsv> \
 #        <runinfo_ftp.tsv> <out_dir> [sample_names_map]
+#   --sample    sample name recorded in the manifest header (the rule's
+#               {sample} wildcard; every download manifest carries it) — required
 #   --manifest  completion manifest path (declared rule output; see
 #               scripts/download_manifest.sh) — required
 # Processes exactly the rows upstream's `branch` sends to the FTP arm when
@@ -23,8 +25,13 @@
 set -euo pipefail
 
 manifest=""
+sample=""
 while [ $# -gt 0 ]; do
     case "$1" in
+        --sample)
+            sample="${2:?sample name required}"
+            shift 2
+            ;;
         --manifest)
             manifest="${2:?manifest path required}"
             shift 2
@@ -42,9 +49,10 @@ tsv="${1:?runinfo tsv required}"
 out_dir="${2:?out dir required}"
 name_map="${3:-}"
 [ -n "$manifest" ] || { echo "ERROR: --manifest is required" >&2; exit 2; }
+[ -n "$sample" ] || { echo "ERROR: --sample is required" >&2; exit 2; }
 
 source scripts/download_manifest.sh
-manifest_begin "$manifest"
+manifest_begin "$manifest" "$sample"
 trap manifest_cleanup EXIT
 
 fastq_dir="$out_dir/ngs/fastq"

@@ -86,6 +86,35 @@ sys.exit(0)
 FASTQ_BODY = b'@read\nACGT\n+\nIIII\n'
 
 
+def rule_thread_override(text, rule, threads):
+    """Return workflow text with one rule's [rules.resources] threads set."""
+    marker = 'name = "%s"' % rule
+    idx = text.index(marker)
+    end = text.find("\n[[rules]]", idx)
+    if end == -1:
+        end = len(text)
+    block = text[idx:end]
+    old = "threads = 2"
+    if old not in block:
+        raise AssertionError("no threads = 2 in rule %s" % rule)
+    return text[:idx] + block.replace(old, "threads = %d" % threads, 1) + text[end:]
+
+
+def render_with_rule_threads(rule, threads, edits=(), replacements_after=()):
+    """Render debug commands with config edits and a per-rule thread count."""
+    text = T.MAIN_TEXT
+    for old, new in edits:
+        if old not in text:
+            raise AssertionError("config edit target not found: %r" % old)
+        text = text.replace(old, new)
+    text = rule_thread_override(text, rule, threads)
+    for old, new in replacements_after:
+        if old not in text:
+            raise AssertionError("mutation target not found: %r" % old)
+        text = text.replace(old, new, 1)
+    return T._debug_for_text(text)
+
+
 class FasterqBranchTest(unittest.TestCase):
     def install_stubs(self, tmp):
         T.write_stub(tmp / "bin", "fasterq-dump", FASTERQ_STUB)
@@ -138,6 +167,10 @@ class FasterqBranchTest(unittest.TestCase):
             single = by_run["SRR2"]
             self.assertIn("SRX2_SRR2.fastq", single["argv"])
             self.assertNotIn("CUSTOM1", single["argv"])
+            pigz_calls = T.read_calls(tmp, "pigz")
+            self.assertEqual(len(pigz_calls), 2)
+            for call in pigz_calls:
+                self.assertEqual(call["argv"][call["argv"].index("--processes") + 1], "2")
             manifest = tmp / "results" / "ngs" / "manifests" / "SRR9984183.sra_fastq_sratools.tsv"
             manifest_rows = manifest.read_text().splitlines()
             self.assertEqual(manifest_rows[:3], [
@@ -166,6 +199,10 @@ class FasterqBranchTest(unittest.TestCase):
                 fastq_1="ftp://example/SRR1.fastq.gz",
             ),
             T.download_row(id="SRX2_SRR2", run_accession="SRR2", single_end="false"),
+            T.download_row(
+                id="SRX3_SRR3", run_accession="SRR3", single_end="true",
+                fastq_aspera="fasp.example:/v/SRR3.fastq.gz",
+            ),
         ]
         with T.test_workdir() as tmp:
             self.install_stubs(tmp)
@@ -198,6 +235,126 @@ class FasterqBranchTest(unittest.TestCase):
             self.assertIn("prefetched SRA directory", result.stderr)
             self.assertFalse(manifest.exists())
             self.assertEqual(list(manifest.parent.glob("*.tmp.*")), [])
+
+    def test_tool_threads_follow_rule_resources_and_mutation(self):
+        # Upstream uses $task.cpus for fasterq-dump --threads, pigz
+        # --processes and fastq-dl --cpus. The port must pass the rule's
+        # configured threads ({threads}) instead of a hardcoded 2.
+        rows_linkless = [
+            T.download_row(id="SRX1_SRR1", run_accession="SRR1", single_end="false")
+        ]
+
+        def seed_prefetch(tmp):
+            d = tmp / "results" / "ngs" / "sra" / "SRR9984183" / "SRR1"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "SRR1.sra").write_bytes(b"x")
+
+        cases = (
+            ("sra_fastq_sratools", T.EDITS_SRATOOLS,
+             "sra_fastq_sratools_sra_SRR9984183", None),
+            ("sra_fastq_sratools_fallback", (),
+             "sra_fastq_sratools_fallback_sra_SRR9984183", None),
+            ("sra_fastq_sratools_dbgap", T.EDITS_DBGAP_NGC,
+             "sra_fastq_sratools_dbgap_sra_SRR9984183", "dummy.ngc"),
+        )
+        for rule, edits, instance, cert in cases:
+            with self.subTest(rule=rule), T.test_workdir() as tmp:
+                self.install_stubs(tmp)
+                T.write_runinfo_owned(tmp, "SRR9984183", rows_linkless, T.DOWNLOAD_HEADER)
+                seed_prefetch(tmp)
+                cmd = render_with_rule_threads(rule, 4, edits)[instance]
+                if cert is not None:
+                    cmd = cmd.replace('"***"', '"%s"' % cert)
+                result = T.run_rule(tmp, cmd)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                argv = T.read_calls(tmp, "fasterq-dump")[0]["argv"]
+                self.assertEqual(argv[argv.index("--threads") + 1], "4")
+                pigz_argv = T.read_calls(tmp, "pigz")[0]["argv"]
+                self.assertEqual(
+                    pigz_argv[pigz_argv.index("--processes") + 1], "4")
+
+        with T.test_workdir() as tmp:
+            T.write_stub(tmp / "bin", "fastq-dl", FASTQDL_STUB)
+            rows = [T.download_row(
+                id="SRX1_SRR1", run_accession="SRR1",
+                fastq_1="ftp://example/SRR1.fastq.gz",
+            )]
+            header = ["id", "run_accession", "fastq_1", "fastq_aspera"]
+            T.write_runinfo_owned(tmp, "SRR9984183", rows, header)
+            cmd = render_with_rule_threads(
+                "sra_fastq_fastqdl", 4, T.EDITS_FASTQDL_NOARGS
+            )["sra_fastq_fastqdl_sra_SRR9984183"]
+            result = T.run_rule(tmp, cmd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            argv = T.read_calls(tmp, "fastq-dl")[0]["argv"]
+            self.assertEqual(argv[argv.index("--cpus") + 1], "4")
+
+        # Mutation: reverting the inline fasterq-dump/pigz placeholders to
+        # the old literal 2 must be caught (rule asks for 4 threads).
+        cmd = render_with_rule_threads(
+            "sra_fastq_sratools", 4, T.EDITS_SRATOOLS,
+            replacements_after=[
+                ("--threads {threads} --outfile", "--threads 2 --outfile"),
+                ("pigz --no-name --processes {threads}", "pigz --no-name --processes 2"),
+            ],
+        )["sra_fastq_sratools_sra_SRR9984183"]
+        with T.test_workdir() as tmp:
+            self.install_stubs(tmp)
+            T.write_runinfo_owned(tmp, "SRR9984183", rows_linkless, T.DOWNLOAD_HEADER)
+            seed_prefetch(tmp)
+            result = T.run_rule(tmp, cmd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            argv = T.read_calls(tmp, "fasterq-dump")[0]["argv"]
+            self.assertEqual(argv[argv.index("--threads") + 1], "2")
+            pigz_argv = T.read_calls(tmp, "pigz")[0]["argv"]
+            self.assertEqual(pigz_argv[pigz_argv.index("--processes") + 1], "2")
+
+        # Mutation: reverting the shared script to literal 2 must be caught
+        # by the fallback rule test above (rule asks for 4 threads).
+        script = (T.ROOT / "scripts" / "sra_fastq_sratools_runs.sh").read_text(
+            encoding="utf-8")
+        mutated = script.replace(
+            '--threads "$threads"', "--threads 2", 1
+        ).replace(
+            '--processes "$threads"', "--processes 2", 1
+        )
+        self.assertNotEqual(mutated, script)
+        base_cmd = T.debug_commands()["sra_fastq_sratools_fallback_sra_SRR9984183"]
+        with T.test_workdir() as tmp:
+            self.install_stubs(tmp)
+            T.write_runinfo_owned(tmp, "SRR9984183", rows_linkless, T.DOWNLOAD_HEADER)
+            seed_prefetch(tmp)
+            mut_script = tmp / "mutated_sra_fastq_sratools_runs.sh"
+            mut_script.write_text(mutated, encoding="utf-8")
+            cmd = render_with_rule_threads(
+                "sra_fastq_sratools_fallback", 4
+            )["sra_fastq_sratools_fallback_sra_SRR9984183"].replace(
+                "scripts/sra_fastq_sratools_runs.sh", str(mut_script), 1)
+            self.assertNotEqual(cmd, base_cmd)
+            result = T.run_rule(tmp, cmd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            argv = T.read_calls(tmp, "fasterq-dump")[0]["argv"]
+            self.assertEqual(argv[argv.index("--threads") + 1], "2")
+            pigz_argv = T.read_calls(tmp, "pigz")[0]["argv"]
+            self.assertEqual(pigz_argv[pigz_argv.index("--processes") + 1], "2")
+
+        # Mutation: reverting fastq-dl --cpus to literal 2 must be caught.
+        cmd = render_with_rule_threads(
+            "sra_fastq_fastqdl", 4, T.EDITS_FASTQDL_NOARGS,
+            replacements_after=[("--cpus {threads}", "--cpus 2")],
+        )["sra_fastq_fastqdl_sra_SRR9984183"]
+        with T.test_workdir() as tmp:
+            T.write_stub(tmp / "bin", "fastq-dl", FASTQDL_STUB)
+            rows = [T.download_row(
+                id="SRX1_SRR1", run_accession="SRR1",
+                fastq_1="ftp://example/SRR1.fastq.gz",
+            )]
+            header = ["id", "run_accession", "fastq_1", "fastq_aspera"]
+            T.write_runinfo_owned(tmp, "SRR9984183", rows, header)
+            result = T.run_rule(tmp, cmd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            argv = T.read_calls(tmp, "fastq-dl")[0]["argv"]
+            self.assertEqual(argv[argv.index("--cpus") + 1], "2")
 
     def test_dbgap_certificate_reaches_fasterq_dump(self):
         rows = [T.download_row(id="SRX1_SRR1", run_accession="SRR1", single_end="false")]

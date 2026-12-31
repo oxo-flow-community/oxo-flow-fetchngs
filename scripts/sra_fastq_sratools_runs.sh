@@ -8,10 +8,13 @@
 # See sra_prefetch_runs.sh for the sibling comment about the frozen inline
 # copies in main.oxoflow.
 #
-# Usage: sra_fastq_sratools_runs.sh [--fallback] --manifest <manifest.tsv> \
-#        <runinfo_ftp.tsv> <sra_dir> <fastq_dir> [certificate] [sample_names_map]
+# Usage: sra_fastq_sratools_runs.sh [--fallback] --threads <n> \
+#        --manifest <manifest.tsv> <runinfo_ftp.tsv> <sra_dir> <fastq_dir> \
+#        [certificate] [sample_names_map]
 #   --fallback  only process runs without FTP/fasp links (same filter as
 #               sra_prefetch_runs.sh --fallback)
+#   --threads   threads for fasterq-dump and pigz (upstream `$task.cpus`,
+#               passed as {threads} by the rule) — required
 #   --manifest  completion manifest path (declared rule output; see
 #               scripts/download_manifest.sh) — required
 #   certificate dbGaP authorized-access certificate; `.ngc` -> `--ngc`,
@@ -21,12 +24,17 @@
 set -euo pipefail
 
 fallback=false
+threads=""
 manifest=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --fallback)
             fallback=true
             shift
+            ;;
+        --threads)
+            threads="${2:?threads value required}"
+            shift 2
             ;;
         --manifest)
             manifest="${2:?manifest path required}"
@@ -47,6 +55,11 @@ fastq_dir="${3:?fastq dir required}"
 cert="${4:-}"
 name_map="${5:-}"
 [ -n "$manifest" ] || { echo "ERROR: --manifest is required" >&2; exit 2; }
+[ -n "$threads" ] || { echo "ERROR: --threads is required" >&2; exit 2; }
+case "$threads" in
+    *[!0-9]*) echo "ERROR: --threads must be a positive integer (got '$threads')" >&2; exit 2 ;;
+esac
+[ "$threads" -gt 0 ] || { echo "ERROR: --threads must be a positive integer (got '$threads')" >&2; exit 2; }
 
 source scripts/download_manifest.sh
 manifest_begin "$manifest" "$(basename "$sra_dir")"
@@ -134,11 +147,11 @@ tail -n +2 "$tsv" | while read -r line; do
         # itself) is moved out of pigz' *.fastq glob — the workaround for the
         # '.'-in-path bug (ncbi/sra-tools#865).
         outfile="${prefix}.fastq"
-        fasterq-dump --split-files --include-technical --threads 2 --outfile "$outfile" $key_file "$sra_file"
+        fasterq-dump --split-files --include-technical --threads "$threads" --outfile "$outfile" $key_file "$sra_file"
         if [ "$se" != "true" ]; then
             mv "$outfile" "$prefix" || echo 'No third file'
         fi
-        pigz --no-name --processes 2 ./*.fastq
+        pigz --no-name --processes "$threads" ./*.fastq
         moved=0
         for f in ./*.fastq.gz; do
             [ -f "$f" ] || continue

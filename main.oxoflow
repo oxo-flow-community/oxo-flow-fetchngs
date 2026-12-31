@@ -21,7 +21,10 @@
 #   - per-run fallback (upstream `branch` triage, gated on
 #     sra_tools_fallback = true): with download_method = 'ftp', runs without
 #     FTP/fasp links go to prefetch/fasterq-dump -> sra_prefetch_fallback +
-#     sra_fastq_sratools_fallback; with download_method = 'aspera', runs
+#     sra_fastq_sratools_fallback (a fasp-only row — fastq_aspera set, fastq_1
+#     empty — is NOT link-less: upstream's branch sends it to the FTP arm and
+#     SRA_FASTQ_FTP fails on the empty fastq_1, so sra_fastq_ftp and
+#     sra_to_samplesheet reject it loudly); with download_method = 'aspera', runs
 #     without a fasp link go to the FTP branch when they have an FTP link
 #     (sra_fastq_ftp_aspera_fallback) and to prefetch/fasterq-dump
 #     otherwise (the same fallback rules — their when-gates cover both
@@ -103,6 +106,10 @@ sample_names = ""
 #     fasterq-dump (unconditional, like the other methods).
 # Set false to opt out: such runs are then skipped with a warning (a
 # documented deviation from upstream).
+# A fasp-only run (fastq_aspera set, fastq_1 empty) is not link-less under
+# download_method = 'ftp': upstream's branch closure keeps it on the FTP arm
+# and SRA_FASTQ_FTP fails on the empty fastq_1, so the FTP rule and the
+# samplesheet reject it loudly (use download_method = 'aspera').
 sra_tools_fallback = true
 # dbGaP authorized-access certificate for the sratools branch (upstream
 # --dbgap_key): path to a .ngc or .jwt file. Empty = public data only — the
@@ -474,6 +481,12 @@ conda = "envs/python313.yaml"
 # validated against the ENA md5 sum. wget flags, ordering and file naming are
 # byte-identical to the upstream process.
 #
+# A run with a fasp link (fastq_aspera) but no FTP link (fastq_1) is rejected
+# before any download: upstream's `branch` closure keeps it on the FTP arm
+# under download_method = 'ftp' and passes an empty fastq_1 to SRA_FASTQ_FTP,
+# which fails on the missing URL; it is not link-less, so the per-run
+# sra-tools fallback would not take it either.
+#
 # The produced file set (single- vs paired-end, per-run names) is
 # data-dependent, so exact FastQ paths cannot be declared rule outputs. The
 # declared output is instead the per-instance completion manifest
@@ -513,6 +526,24 @@ c_fq2=$(col_of fastq_2)
 c_md51=$(col_of md5_1)
 c_md52=$(col_of md5_2)
 c_se=$(col_of single_end)
+c_fasp=$(col_of fastq_aspera)
+
+# Upstream's `branch` closure classifies a run with a fasp link
+# (fastq_aspera) but no FTP link (fastq_1) as the FTP arm under
+# download_method = 'ftp' and passes an empty fastq_1 to SRA_FASTQ_FTP,
+# which fails on the missing URL. Such a run is not link-less, so the
+# per-run sra-tools fallback does not take it either: reject it loudly
+# before any download instead of silently skipping it and letting the
+# samplesheet point at FastQ files no rule produces.
+tail -n +2 "$tsv" | while read -r line; do
+    fq1=$(field_of "$line" "$c_fq1")
+    fasp=$(field_of "$line" "$c_fasp")
+    if [ -z "$fq1" ] && [ -n "$fasp" ]; then
+        run_id=$(field_of "$line" "$c_id")
+        echo "ERROR: ${run_id} has no FTP link (fastq_1) but has a fasp link (fastq_aspera); download_method = 'ftp' routes this run to the FTP arm upstream, where SRA_FASTQ_FTP fails on the empty fastq_1. Re-run with download_method = 'aspera'." >&2
+        exit 1
+    fi
+done
 
 # One row per run: download each FastQ file and verify its md5sum
 tail -n +2 "$tsv" | while read -r line; do
@@ -521,7 +552,7 @@ tail -n +2 "$tsv" | while read -r line; do
     fq1=$(field_of "$line" "$c_fq1")
     md51=$(field_of "$line" "$c_md51")
     if [ -z "$fq1" ]; then
-        echo "WARNING: no FTP link for ${run_id}; handled by the per-run sra-tools fallback (sra_prefetch_fallback) when sra_tools_fallback = true, skipping here" >&2
+        echo "WARNING: no FTP/fasp link for ${run_id}; handled by the per-run sra-tools fallback (sra_prefetch_fallback) when sra_tools_fallback = true, skipping here" >&2
         continue
     fi
     prefix=$(sample_name_prefix "$run" "$run_id" "$name_map")
@@ -691,7 +722,9 @@ conda = "envs/sra-tools-curl.yaml"
 # `<prefix>_1.fastq.gz` / `<prefix>_2.fastq.gz` for paired runs; prefix =
 # sample_name or <experiment>_<run>), the paired "third file" moved aside by the upstream
 # `mv $outfile $prefix || echo 'No third file'` guard — the workaround for
-# the '.'-in-path bug (ncbi/sra-tools#865) — then pigz. Files land in
+# the '.'-in-path bug (ncbi/sra-tools#865) — then pigz. The tool thread flags
+# follow the rule resources: `--threads {threads}` for fasterq-dump and
+# `--processes {threads}` for pigz (upstream `$task.cpus`). Files land in
 # ngs/fastq/ and the samplesheet references the actual per-branch file names
 # (see sra_to_samplesheet). fasterq-dump runs in a per-run temp dir so
 # concurrent rule instances in the shared workdir cannot cross-talk.
@@ -767,11 +800,11 @@ tail -n +2 "$tsv" | while read -r line; do
         # itself) is moved out of pigz' *.fastq glob — the workaround for the
         # '.'-in-path bug (ncbi/sra-tools#865).
         outfile="${prefix}.fastq"
-        fasterq-dump --split-files --include-technical --threads 2 --outfile "$outfile" "$sra_file"
+        fasterq-dump --split-files --include-technical --threads {threads} --outfile "$outfile" "$sra_file"
         if [ "$se" != "true" ]; then
             mv "$outfile" "$prefix" || echo 'No third file'
         fi
-        pigz --no-name --processes 2 ./*.fastq
+        pigz --no-name --processes {threads} ./*.fastq
         moved=0
         for f in ./*.fastq.gz; do
             [ -f "$f" ] || continue
@@ -807,7 +840,8 @@ conda = "envs/sra-tools-pigz.yaml"
 # bypassing the NCBI/SRA endpoints. Upstream runs
 # `fastq-dl ${ext.args} --prefix <meta.id> --accession <run_accession>
 # --cpus <task.cpus> --outdir .`, with ext.args from --extra_fastqdl_args
-# (2.0.0, e.g. '--protocol https'). The tool's own output names are carried
+# (2.0.0, e.g. '--protocol https'); the port passes `{threads}` (the rule's
+# configured threads) for <task.cpus>. The tool's own output names are carried
 # into the samplesheet (`<run>[_1|_2].fastq.gz`), and the module's
 # publishDirs stage `<meta.id>-run-info.tsv` (+ the paired-run
 # `<meta.id>-run-mergers.tsv`, upstream output optional: true) into
@@ -885,7 +919,7 @@ tail -n +2 "$tsv" | while read -r line; do
             {config.extra_fastqdl_args} \\
             --prefix ${run_id} \\
             --accession ${run} \\
-            --cpus 2 \\
+            --cpus {threads} \\
             --outdir .
         moved=0
         for f in ./*.fastq.gz; do
@@ -942,7 +976,11 @@ conda = "envs/fastq-dl.yaml"
 # Upstream triages each run at runtime: runs whose metadata has NEITHER an
 # FTP link (fastq_1) NOR a fasp link (fastq_aspera) are sent to prefetch +
 # fasterq-dump per run (branch condition `!meta.fastq_aspera && !meta.fastq_1`)
-# — for download_method = 'ftp', 'aspera' AND 'fastq-dl' alike. oxo-flow
+# — for download_method = 'ftp', 'aspera' AND 'fastq-dl' alike. A fasp-only
+# row (fastq_aspera set, fastq_1 empty) under ftp is therefore NOT handled
+# here; sra_fastq_ftp and sra_to_samplesheet reject it loudly. The
+# fasterq-dump/pigz script receives `--threads {threads}` (upstream
+# `$task.cpus`). oxo-flow
 # cannot branch per row, so the triage is ported as when-gated branches:
 # on by default for 'ftp'/'aspera' (sra_tools_fallback = true, matching
 # upstream) and for 'fastq-dl'. Set sra_tools_fallback = false to opt out.
@@ -982,7 +1020,7 @@ input = ["{config.out_dir}/ngs/metadata/{sample}.runinfo_owned.tsv"]
 output = ["{config.out_dir}/ngs/manifests/{sample}.sra_fastq_sratools_fallback.tsv"]
 depends_on = ["sra_prefetch_fallback", "sra_sample_names"]
 when = 'wildcard.group == "sra" && !config.skip_download && (((config.download_method == "ftp" || config.download_method == "aspera") && config.sra_tools_fallback) || config.download_method == "fastq-dl")'
-shell = "bash scripts/sra_fastq_sratools_runs.sh --fallback --manifest \"{output[0]}\" \"{input}\" \"{config.out_dir}/ngs/sra/{sample}\" \"{config.out_dir}/ngs/fastq\" \"{config.dbgap_key}\" \"{config.out_dir}/ngs/metadata/sample_names.tsv\""
+shell = "bash scripts/sra_fastq_sratools_runs.sh --fallback --threads {threads} --manifest \"{output[0]}\" \"{input}\" \"{config.out_dir}/ngs/sra/{sample}\" \"{config.out_dir}/ngs/fastq\" \"{config.dbgap_key}\" \"{config.out_dir}/ngs/metadata/sample_names.tsv\""
 retries = 2
 
 [rules.resources]
@@ -1030,7 +1068,7 @@ input = ["{config.out_dir}/ngs/metadata/{sample}.runinfo_owned.tsv"]
 output = ["{config.out_dir}/ngs/manifests/{sample}.sra_fastq_sratools_dbgap.tsv"]
 depends_on = ["sra_prefetch_dbgap", "sra_sample_names"]
 when = 'wildcard.group == "sra" && !config.skip_download && config.download_method == "sratools" && config.dbgap_key != ""'
-shell = "bash scripts/sra_fastq_sratools_runs.sh --manifest \"{output[0]}\" \"{input}\" \"{config.out_dir}/ngs/sra/{sample}\" \"{config.out_dir}/ngs/fastq\" \"{config.dbgap_key}\" \"{config.out_dir}/ngs/metadata/sample_names.tsv\""
+shell = "bash scripts/sra_fastq_sratools_runs.sh --threads {threads} --manifest \"{output[0]}\" \"{input}\" \"{config.out_dir}/ngs/sra/{sample}\" \"{config.out_dir}/ngs/fastq\" \"{config.dbgap_key}\" \"{config.out_dir}/ngs/metadata/sample_names.tsv\""
 retries = 2
 
 [rules.resources]
@@ -1203,7 +1241,9 @@ conda = "envs/aspera-cli.yaml"
 # With download_method = 'aspera', runs that have an FTP link (fastq_1) but
 # no fasp link (fastq_aspera) are sent to the FTP process per run. Ported as
 # a when-gated branch (same toggle as the sra-tools fallback), on by default
-# via sra_tools_fallback = true (set false to opt out). Same
+# via sra_tools_fallback = true (set false to opt out). The rule passes
+# `--sample {sample}` so the manifest carries the same `# sample` header as
+# every other download manifest. Same
 # completion-manifest output convention as sra_fastq_ftp / sra_fastq_aspera:
 # the produced file set is data-dependent; the md5sum verification inside
 # the command is the correctness gate.
@@ -1215,7 +1255,7 @@ input = ["{config.out_dir}/ngs/metadata/{sample}.runinfo_owned.tsv"]
 output = ["{config.out_dir}/ngs/manifests/{sample}.sra_fastq_ftp_aspera_fallback.tsv"]
 depends_on = ["sra_sample_names"]
 when = 'wildcard.group == "sra" && !config.skip_download && config.download_method == "aspera" && config.sra_tools_fallback'
-shell = "bash scripts/sra_fastq_ftp_aspera_runs.sh --manifest \"{output[0]}\" \"{input}\" \"{config.out_dir}\" \"{config.out_dir}/ngs/metadata/sample_names.tsv\""
+shell = "bash scripts/sra_fastq_ftp_aspera_runs.sh --sample \"{sample}\" --manifest \"{output[0]}\" \"{input}\" \"{config.out_dir}\" \"{config.out_dir}/ngs/metadata/sample_names.tsv\""
 retries = 2
 
 [rules.resources]

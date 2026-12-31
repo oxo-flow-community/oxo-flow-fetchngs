@@ -114,6 +114,18 @@ def check_contract(text):
         assert "trap manifest_cleanup EXIT" in body, script
         if script == "sra_fastq_sratools_runs.sh":
             assert '[ -s "$f" ]' in body, script
+    # Every download manifest header carries the sample name. Inline rules
+    # pass {sample}; script rules pass it as --sample (ftp fallback) or
+    # derive it from the per-sample sra-dir basename.
+    ftp_fallback = rules["sra_fastq_ftp_aspera_fallback"]["shell"]
+    assert '--sample \\"{sample}\\"' in ftp_fallback, (
+        "sra_fastq_ftp_aspera_fallback script call lacks --sample {sample}")
+    ftp_script = (SCRIPTS / "sra_fastq_ftp_aspera_runs.sh").read_text(encoding="utf-8")
+    assert "--sample is required" in ftp_script
+    assert 'manifest_begin "$manifest" "$sample"' in ftp_script
+    for script in ("sra_prefetch_runs.sh", "sra_fastq_sratools_runs.sh"):
+        body = (SCRIPTS / script).read_text(encoding="utf-8")
+        assert 'manifest_begin "$manifest" "$(basename "$sra_dir")"' in body, script
 
 
 class ManifestContractTest(unittest.TestCase):
@@ -141,6 +153,10 @@ class ManifestContractTest(unittest.TestCase):
                 'output = ["{config.out_dir}/ngs/manifests/{sample}.sra_fastq_aspera.tsv"]',
                 'output = ["{config.out_dir}/ngs/manifests/sra_fastq_aspera.tsv"]',
             ),
+            "drop_ftp_fallback_sample_arg": (
+                'bash scripts/sra_fastq_ftp_aspera_runs.sh --sample \\"{sample}\\" --manifest',
+                'bash scripts/sra_fastq_ftp_aspera_runs.sh --manifest',
+            ),
         }
         for label, (old, new) in mutations.items():
             with self.subTest(label=label):
@@ -163,6 +179,23 @@ class ManifestContractTest(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn("--manifest is required", result.stderr)
+
+    def test_ftp_fallback_script_requires_sample_argument(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(
+                [
+                    "bash",
+                    str(SCRIPTS / "sra_fastq_ftp_aspera_runs.sh"),
+                    "--manifest",
+                    os.path.join(tmp, "manifest.tsv"),
+                    "tsv.tsv",
+                    os.path.join(tmp, "out"),
+                ],
+                cwd=ROOT, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("--sample is required", result.stderr)
+            self.assertFalse(os.path.exists(os.path.join(tmp, "manifest.tsv")))
 
     def test_manifest_helper_atomic_finish_and_failure_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:
