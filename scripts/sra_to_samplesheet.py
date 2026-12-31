@@ -29,6 +29,10 @@ Upstream 2.0.0 keeps the CHANNEL_SRA_CREATE_CSV subworkflow
    no rule ever downloads.
 3. `<id>.mappings.csv` — the sample-id mapping restricted to the columns
    given by `--sample_mapping_fields`, validated against the available keys.
+4. `--download_method` values outside the ported set (`ftp`, `sratools`,
+   `aspera`, `fastq-dl`) — upstream 2.0.0's `aws` and any unknown string —
+   are rejected (exit 1, no outputs written). oxo-flow's config validation
+   rejects them before any rule runs; this is the script-level guard.
 
 nf-core pipeline extras follow 2.0.0 `buildPipelineMap`:
 
@@ -82,6 +86,7 @@ LOOKUP_FIELDS = [
 ]
 
 LONG_READ_PLATFORMS = {"OXFORD_NANOPORE", "PACBIO_SMRT"}
+SUPPORTED_DOWNLOAD_METHODS = ("ftp", "sratools", "aspera", "fastq-dl")
 PIPELINES = {
     "",
     "ampliseq",
@@ -359,6 +364,13 @@ def main():
         sys.exit(
             "Invalid option for '--nf_core_pipeline': {}. Valid options: {}".format(
                 pipeline, ", ".join(sorted(PIPELINES - {""}))
+            )
+        )
+    if download_method not in SUPPORTED_DOWNLOAD_METHODS:
+        sys.exit(
+            "ERROR: invalid value '{}' for --download_method. Allowed: [{}] "
+            "(upstream 2.0.0 also accepts 'aws', which is not ported).".format(
+                download_method, ", ".join(SUPPORTED_DOWNLOAD_METHODS)
             )
         )
 

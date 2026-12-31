@@ -13,7 +13,7 @@
     "license": "MIT"
   },
   "created": "2026-08-15",
-  "updated": "2026-12-22",
+  "updated": "2026-12-31",
   "domain": "genomics",
   "tags": [
     "sra",
@@ -51,7 +51,7 @@
     "pride_download"
   ],
   "excluded": [
-    "--download_method aws (P2, optional download variant): not ported. Upstream stages per-run s3://sra-pub-run-odp/ objects with Nextflow's anonymous S3 filesystem (tests set aws.client.anonymous = true) and falls back per run when an object is missing. The pinned oxo-flow S3 backend is feature-gated and credential-only, and no upstream-pinned environment bundles sra-tools with an S3 client, so a faithful branch would need a new composite environment plus a per-run existence manifest. The default, sratools, aspera and fastq-dl paths are ported; see README.md."
+    "--download_method aws (P2, optional download variant): not ported. Upstream 2.0.0 (commit a41a9e370a3731188c713ac1a374ea10084f2491) download_method enum is [aspera, aws, fastq-dl, ftp, sratools]; the port supports ftp (default), sratools, aspera and fastq-dl. Upstream's aws branch stages per-run s3://sra-pub-run-odp/ objects with Nextflow's anonymous S3 filesystem (tests set aws.client.anonymous = true) and falls back per run when an object is missing. The pinned oxo-flow S3 backend is feature-gated and credential-only, and no upstream-pinned environment bundles sra-tools with an S3 client, so a faithful branch would need a new composite environment plus a per-run existence manifest. The config boundary rejects --download_method aws (and any other value outside the supported choices [ftp, sratools, aspera, fastq-dl]) at validation time with a non-zero exit before any rule is planned: Error: invalid value 'aws' for config 'download_method'. Allowed: [ftp, sratools, aspera, fastq-dl]. See README.md (Download method scope)."
   ],
   "rule_count": 22,
   "tools": [
@@ -84,6 +84,8 @@
     "nf-core/untar module: already unreachable in 1.12.0 (no workflow/subworkflow included it) and removed from the upstream tree entirely in 1.13.0; the port never carried a rule for it",
     "adaptivecard/slackreport webhook assets + hook_url/imNotification: removed by upstream in 1.13.0, so there is nothing to port (see the README fidelity table)",
     "softwareVersionsToYAML + pipeline_info/nf_core_fetchngs_software_versions.yml: nf-core plugin/topic boilerplate; covered by the engine-native `oxo-flow report --versions-yml` export, not by a runtime rule (see README)",
-    "deprecated --skip_fastq_download alias: upstream 2.0.0 keeps the old name only as a hidden deprecated parameter that accepts false. The port does not declare it; use --skip_download."
+    "deprecated --skip_fastq_download alias: upstream 2.0.0 keeps the old name only as a hidden deprecated parameter that accepts false. The port does not declare it; use --skip_download.",
+    "deprecated --force_sratools_download alias: upstream 2.0.0 keeps it only as a hidden deprecated parameter that accepts false (schema enum [false]); the port does not declare it; use --download_method sratools.",
+    "generic --publish_dir_mode enum: nf-core boilerplate publishDir option; oxo-flow has no publishDir and declares outputs directly at their ngs/ and proteomics/ paths (see PORTING.md)."
   ]
 }

@@ -1108,6 +1108,7 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --samples) samples="${2:-}"; shift 2 ;;
         --download_method) method="${2:-}"; shift 2 ;;
+        --download_method=*) method="${1#*=}"; shift ;;
         --nf_core_pipeline) pipeline="${2:-}"; shift 2 ;;
         --proteomics_file_categories) cats="${2:-}"; shift 2 ;;
         --skip_download) skip="${2:-}"; shift 2 ;;
@@ -1118,10 +1119,12 @@ while [ "$#" -gt 0 ]; do
         *) shift ;;
     esac
 done
-if [ "$method" = "aws" ]; then
-    echo "invalid value 'aws'" >&2
-    exit 2
-fi
+case "$method" in
+    aws|bogus)
+        echo "Error: invalid value '$method' for config 'download_method'. Allowed: [ftp, sratools, aspera, fastq-dl]" >&2
+        exit 2
+        ;;
+esac
 if [ "$pipeline" = "not_a_pipeline" ]; then
     echo "invalid value 'not_a_pipeline'" >&2
     exit 2

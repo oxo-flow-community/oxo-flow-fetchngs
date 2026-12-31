@@ -147,6 +147,18 @@ grep -q "sra_fastq_sratools_fallback_sra_SRR9984183" "$tmpdir/dry-default.txt"
 grep -q "sra_run_ownership" "$tmpdir/dry-default.txt"
 grep -q "sra_apply_ownership_sra_SRR9984183" "$tmpdir/dry-default.txt"
 
+echo "==> dry-run: explicit default ftp plan matches the default plan"
+"$OXO" dry-run main.oxoflow --download_method ftp > "$tmpdir/dry-ftp.txt" 2>&1
+python3 - "$tmpdir/dry-default.txt" "$tmpdir/dry-ftp.txt" <<'PY'
+import re, sys
+def plan(path):
+    text = open(path, encoding="utf-8").read()
+    return re.findall(r"^(?:Plan:.*|\s+\d+\.\s+.*)$", text, re.MULTILINE)
+default, ftp = plan(sys.argv[1]), plan(sys.argv[2])
+assert default == ftp, "explicit --download_method ftp changed the default plan"
+assert default, "default plan missing"
+PY
+
 echo "==> dry-run: PRIDE-only selection"
 "$OXO" dry-run main.oxoflow --samples PXD000001 > "$tmpdir/dry-pride.txt" 2>&1
 grep -q "pride_download_pride_PXD000001" "$tmpdir/dry-pride.txt"
@@ -198,12 +210,23 @@ grep -q "results/ngs/manifests/SRR9984183.sra_fastq_sratools_fallback.tsv" "$tmp
 "$OXO" dry-run main.oxoflow --sra_tools_fallback false > "$tmpdir/dry-nofallback.txt" 2>&1
 fail_if_match "sra_prefetch_fallback_sra_SRR9984183" "$tmpdir/dry-nofallback.txt"
 
-echo "==> invalid options fail fast (aws excluded, unknown pipeline/category)"
-if "$OXO" dry-run main.oxoflow --download_method aws > "$tmpdir/aws.txt" 2>&1; then
-    echo "download_method aws must be rejected (not ported)"
+echo "==> download_method boundary: upstream-unported aws and unknown values fail closed before planning"
+for bad in aws bogus; do
+    if "$OXO" dry-run main.oxoflow --download_method "$bad" > "$tmpdir/dm-$bad.txt" 2>&1; then
+        echo "download_method $bad must be rejected (fail-closed boundary)"
+        exit 1
+    fi
+    grep -qF "Error: invalid value '$bad' for config 'download_method'. Allowed: [ftp, sratools, aspera, fastq-dl]" "$tmpdir/dm-$bad.txt"
+    fail_if_match "Plan:" "$tmpdir/dm-$bad.txt"
+done
+if "$OXO" dry-run main.oxoflow --download_method=aws > "$tmpdir/dm-aws-eq.txt" 2>&1; then
+    echo "download_method=aws must be rejected (fail-closed boundary)"
     exit 1
 fi
-grep -q "invalid value 'aws'" "$tmpdir/aws.txt"
+grep -qF "Error: invalid value 'aws' for config 'download_method'. Allowed: [ftp, sratools, aspera, fastq-dl]" "$tmpdir/dm-aws-eq.txt"
+fail_if_match "Plan:" "$tmpdir/dm-aws-eq.txt"
+
+echo "==> invalid options fail fast (unknown pipeline/category)"
 if "$OXO" dry-run main.oxoflow --nf_core_pipeline not_a_pipeline > "$tmpdir/pipeline.txt" 2>&1; then
     echo "unknown nf_core_pipeline must be rejected"
     exit 1
