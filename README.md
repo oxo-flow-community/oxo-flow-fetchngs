@@ -74,6 +74,10 @@ cd oxo-flow-fetchngs
   2 threads / 8 GB) are the heaviest; metadata/samplesheet rules use
   1 thread / 1-6 GB; `sra_prefetch` 1 thread / 2 GB; `sra_fastq_aspera`
   1 thread / 4 GB. Download and metadata rules carry a 4 h time limit.
+  The tool thread flags follow the rule's `[rules.resources] threads` via
+  `{threads}` (upstream passes `$task.cpus`): fasterq-dump `--threads`,
+  pigz `--processes` and fastq-dl `--cpus` all use the configured rule
+  threads (default 2 for the conversion and fastq-dl rules).
 - **Metadata fields** — `--ena_metadata_fields` must include the minimal
   upstream fields `run_accession`, `experiment_accession`, `library_layout`,
   `fastq_ftp` and `fastq_md5` (checked at startup); the empty default uses the
@@ -89,7 +93,13 @@ cd oxo-flow-fetchngs
   sra-tools by default, matching upstream; with the `sra_tools_fallback`
   opt-out it is skipped with a warning and its samplesheet row carries the
   ENA links (or blank FastQ columns when no link exists), never a dangling
-  local path. The `sratools` branch reaches the NCBI SRA endpoints (prefetch /
+  local path. A run with a fasp link (`fastq_aspera`) but no FTP link
+  (`fastq_1`) under `download_method = "ftp"` fails loudly before any
+  download: upstream's `branch` closure sends it to the FTP arm, where
+  `SRA_FASTQ_FTP` fails on the empty `fastq_1`, and the fallback only handles
+  runs with neither link. Re-run such data with `download_method = "aspera"`;
+  the samplesheet rule also refuses these rows, so a run can never emit a
+  local `ngs/fastq/...` path that no rule downloads. The `sratools` branch reaches the NCBI SRA endpoints (prefetch /
   fasterq-dump) and the NCBI locate endpoint used for the md5 check of
   checksum-less prefetch archives; the `aspera` branch needs ENA fasp on
   port 33001 plus outbound internet at runtime (the 4.28.0 `aspera-cli`
@@ -249,7 +259,7 @@ overrides):
 | `extra_fastqdl_args` | (empty) | fastq-dl flags | extra flags for `fastq-dl`, e.g. `--protocol https` (`extra_fastqdl_args='--protocol https'`) |
 | `skip_download` | `false` | bool | fetch metadata (and PRIDE file list), write samplesheet/report, download no FastQ/PRIDE files; FastQ columns carry ENA links. Upstream 2.0.0 renamed `--skip_fastq_download`; the old name is not declared |
 | `sample_names` | (empty) | CSV/TSV path | columns `accession`, `name`, optional `sample`; names FastQ files/samples from metadata templates and enables the NCBI GEO lookup for GSM rows or `geo_*`/`ncbi_*` fields; not available with `fastq-dl`; see the upstream [naming documentation](https://nf-co.re/fetchngs/usage#naming-samples-and-fastq-files) and `test/fixtures/sample_names*.csv`; problems stop the run before download and are listed in `ngs/samplesheet/sample_names_report.tsv` |
-| `sra_tools_fallback` | `true` | bool | per-run triage for runs without the method's links: on by default so link-less runs download via sra-tools under `ftp`/`aspera`/`fastq-dl`; `false` skips them with a warning and writes ENA links/blank columns in the samplesheet (documented deviation) |
+| `sra_tools_fallback` | `true` | bool | per-run triage for runs without the method's links: on by default so link-less runs download via sra-tools under `ftp`/`aspera`/`fastq-dl`; `false` skips them with a warning and writes ENA links/blank columns in the samplesheet (documented deviation). A fasp-only row (fasp link, no FTP link) under `download_method = "ftp"` is not link-less: it fails loudly in the FTP rule and the samplesheet (upstream sends it to the failing FTP arm); use `download_method = "aspera"` |
 | `dbgap_key` | (empty) | path (`.ngc`/`.jwt`) | dbGaP authorized-access certificate for the sratools branch (env-routed/sensitive); empty = public data only |
 | `nf_core_pipeline` | (empty) | `ampliseq`, `atacseq`, `detaxizer`, `mag`, `metatdenovo`, `rnaseq`, `sarek`, `taxprofiler`, `viralmetagenome`, `viralrecon` | tailors the samplesheet; `metatdenovo`/`viralrecon` add no extra columns |
 | `nf_core_rnaseq_strandedness` | `auto` | string | strandedness written to the samplesheet for `nf_core_pipeline = "rnaseq"` (e.g. `auto`, `forward`, `reverse`, `unstranded`) |
@@ -283,7 +293,7 @@ live in [PORTING.md](PORTING.md).
 |---|---|
 | input validation + metadata | `check_ids` validates ids/fields and splits selected SRA/PRIDE ids into internal manifests; `sra_ids_to_runinfo` fetches ENA metadata with retries and fail-closed validation; `sra_runinfo_to_ftp` derives FastQ links; `sra_run_ownership` + `sra_apply_ownership` deduplicate overlapping accessions (`unique()`) |
 | FastQ downloads | `ftp` (wget + md5 verify, staged/atomic, corrupt-file repair), `sratools` (prefetch + `vdb-validate` + fasterq-dump + pigz, optional dbGaP certificate), `aspera` (runtime `ascli conf ascp install`, md5 verify), `fastq-dl` (ENA mirrors, extra args) — each when-gated by `download_method` |
-| per-run fallback / dbGaP | `sra_tools_fallback=true` routes runs lacking the method's links to FTP/Aspera fallback or sra-tools, matching upstream `branch`; `false` skips them with a warning and ENA links/blank columns in the samplesheet; `dbgap_key` enables the certificate branch |
+| per-run fallback / dbGaP | `sra_tools_fallback=true` routes runs lacking the method's links to FTP/Aspera fallback or sra-tools, matching upstream `branch`; `false` skips them with a warning and ENA links/blank columns in the samplesheet; a fasp-only run (no `fastq_1`, non-empty `fastq_aspera`) under `download_method = "ftp"` fails loudly in `sra_fastq_ftp` and `sra_to_samplesheet` (upstream's branch sends it to the FTP arm, which fails on the empty `fastq_1`; the fallback handles only runs with neither link) — use `download_method = "aspera"`; `dbgap_key` enables the certificate branch |
 | samplesheet + mappings | `sra_to_samplesheet` mirrors upstream `buildPipelineMap` for all `nf_core_pipeline` targets; `combine_samplesheets` / `combine_mappings` gather selected ids with `keepHeader` + sorted rows; `multiqc_mappings_config` writes `multiqc_config.yml` |
 | `--sample_names` | `sra_sample_names` resolves run/experiment/sample/study precedence, collisions and the 200-character limit, with NCBI GEO lookup for GSM/geo/ncbi fields and a report; validation runs after metadata fetch but before any download |
 | PRIDE (`PXD…`) | `pride_files_metadata` lists project files (JSON-validated) and `pride_download` selects `proteomics_file_categories` + SDRF, downloads with `pride_timeout_seconds` timeouts and checksum/size verification, then atomically publishes under `proteomics/files/<PXD>/` |
@@ -333,8 +343,12 @@ live in [PORTING.md](PORTING.md).
   `"fastq-dl"`). The upstream per-run triage is on by default
   (`sra_tools_fallback = true`); setting it `false` skips link-less runs with
   a warning and writes ENA links/blank columns in the samplesheet instead of
-  nonexistent local paths (documented deviation). `--download_method aws` is
-  not ported (see "Excluded upstream branches").
+  nonexistent local paths (documented deviation). A fasp-only run (fasp link,
+  no FTP link) under `download_method = "ftp"` is rejected loudly by the FTP
+  rule and the samplesheet rather than silently skipped (upstream's branch
+  sends it to the FTP arm, which fails on the empty `fastq_1`; the fallback
+  only takes runs with neither link) — use `download_method = "aspera"`.
+  `--download_method aws` is not ported (see "Excluded upstream branches").
 - **Sequential per-id work:** each rule instance processes the runs of one
   input id sequentially (upstream runs per-run processes in parallel); `-j`
   parallelism applies across input ids. PRIDE files are downloaded
@@ -344,7 +358,9 @@ live in [PORTING.md](PORTING.md).
   SRATOOLS_PREFETCH 1 CPU / 2 GB (upstream 2 / 12 GB), SRATOOLS_FASTERQDUMP
   2 CPUs / 8 GB (upstream 6 / 36 GB / 8 h), ASPERA_CLI 1 CPU / 4 GB (upstream
   6 / 36 GB / 8 h), FASTQDL 2 CPUs / 12 GB (upstream 6 / 36 GB / 8 h);
-  SRA_FASTQ_FTP uses 1 CPU / 1 GB as upstream 2.0.0.
+  SRA_FASTQ_FTP uses 1 CPU / 1 GB as upstream 2.0.0. The tool thread flags
+  still follow each rule's configured threads (`{threads}`, upstream
+  `$task.cpus`), so raising `[rules.resources] threads` scales them.
 - **Published intermediates / manifests:** `ngs/sra/` (prefetch
   intermediates), raw and ownership-filtered runinfo tables in
   `ngs/metadata/`, and `ngs/custom/user-settings.mkfg` (created when a

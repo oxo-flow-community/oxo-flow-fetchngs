@@ -994,6 +994,8 @@ class ShellHelpersTest(unittest.TestCase):
                 [
                     "bash",
                     os.path.join(SCRIPTS, "sra_fastq_sratools_runs.sh"),
+                    "--threads",
+                    "2",
                     "--manifest",
                     rel(manifest),
                     rel(tsv),
@@ -1038,6 +1040,31 @@ class ShellHelpersTest(unittest.TestCase):
                 [],
             )
 
+    def test_fasterq_script_requires_positive_threads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = os.path.join(tmp, "m.tsv")
+            base = [
+                "bash",
+                os.path.join(SCRIPTS, "sra_fastq_sratools_runs.sh"),
+                "--manifest",
+                manifest,
+                "tsv.tsv",
+                os.path.join(tmp, "sra"),
+                os.path.join(tmp, "fastq"),
+            ]
+            result = subprocess.run(base, cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("--threads is required", result.stderr)
+            for bad in ("0", "abc", "-1"):
+                with self.subTest(threads=bad):
+                    result = subprocess.run(
+                        base[:2] + ["--threads", bad] + base[2:],
+                        cwd=ROOT, capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("--threads must be a positive integer", result.stderr)
+            self.assertFalse(os.path.exists(manifest))
+
     def test_ftp_fallback_script_handles_missing_fastq_aspera(self):
         md5_x = "9dd4e461268c8034f5c8564e155c67a6"
         header = ["id", "run_accession", "fastq_1", "fastq_2", "md5_1", "md5_2", "single_end"]
@@ -1076,6 +1103,8 @@ class ShellHelpersTest(unittest.TestCase):
                 [
                     "bash",
                     os.path.join(SCRIPTS, "sra_fastq_ftp_aspera_runs.sh"),
+                    "--sample",
+                    "SRX1",
                     "--manifest",
                     manifest,
                     tsv,
@@ -1094,14 +1123,51 @@ class ShellHelpersTest(unittest.TestCase):
             with open(manifest, encoding="utf-8") as fin:
                 rows = fin.read().splitlines()
             self.assertEqual(rows[0], "# fetchngs download manifest v1")
-            self.assertEqual(rows[1], "path\tbytes\tintegrity")
+            self.assertEqual(rows[1], "# sample\tSRX1")
+            self.assertEqual(rows[2], "path\tbytes\tintegrity")
             self.assertEqual(
-                [line.split("\t") for line in rows[2:]],
+                [line.split("\t") for line in rows[3:]],
                 [
                     ["ngs/fastq/SRX1_SRR1_1.fastq.gz", "1", "md5:" + md5_x],
                     ["ngs/fastq/SRX1_SRR1_2.fastq.gz", "1", "md5:" + md5_x],
                 ],
             )
+
+            # Mutation self-test: the old script called manifest_begin
+            # without a sample name, so the header lost the `# sample` row
+            # (the generic manifest helper contract expects it).
+            script_path = os.path.join(SCRIPTS, "sra_fastq_ftp_aspera_runs.sh")
+            with open(script_path, encoding="utf-8") as fin:
+                script_text = fin.read()
+            old_begin = 'manifest_begin "$manifest" "$sample"\n'
+            self.assertIn(old_begin, script_text)
+            mutated_script = os.path.join(tmp, "mutated_sra_fastq_ftp_aspera_runs.sh")
+            with open(mutated_script, "w", encoding="utf-8") as fout:
+                fout.write(script_text.replace(old_begin, 'manifest_begin "$manifest"\n', 1))
+            out_dir2 = os.path.join(tmp, "results2")
+            manifest2 = os.path.join(out_dir2, "ngs", "manifests", "SRX1.sra_fastq_ftp_aspera_fallback.tsv")
+            result = subprocess.run(
+                [
+                    "bash",
+                    mutated_script,
+                    "--sample",
+                    "SRX1",
+                    "--manifest",
+                    manifest2,
+                    tsv,
+                    out_dir2,
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(manifest2, encoding="utf-8") as fin:
+                mutated_rows = fin.read().splitlines()
+            self.assertEqual(mutated_rows[:2], [
+                "# fetchngs download manifest v1", "path\tbytes\tintegrity"])
+            self.assertNotIn("# sample\t", "\n".join(mutated_rows))
 
     def test_ncbi_settings_creates_one_file(self):
         with tempfile.TemporaryDirectory() as tmp:

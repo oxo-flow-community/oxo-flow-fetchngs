@@ -20,7 +20,14 @@ Upstream 2.0.0 keeps the CHANNEL_SRA_CREATE_CSV subworkflow
    With `--skip_download` no FastQ file is produced, so the ENA FTP/Aspera
    link from the runinfo table is written instead (upstream: ch_sra_metadata
    keeps the ENA columns when the download block is skipped).
-2. `<id>.mappings.csv` — the sample-id mapping restricted to the columns
+2. A run with a fasp link (`fastq_aspera`) but no FTP link (`fastq_1`) under
+   `download_method = 'ftp'` is rejected (exit 1, no outputs written): the
+   upstream `branch` closure keeps it on the FTP arm and passes an empty
+   `fastq_1` to SRA_FASTQ_FTP, which fails on the missing URL. It is not
+   link-less, so the per-run sra-tools fallback does not take it either.
+   Writing local `ngs/fastq/...` paths for such a row would point at files
+   no rule ever downloads.
+3. `<id>.mappings.csv` — the sample-id mapping restricted to the columns
    given by `--sample_mapping_fields`, validated against the available keys.
 
 nf-core pipeline extras follow 2.0.0 `buildPipelineMap`:
@@ -104,6 +111,33 @@ def final_branch(row, download_method):
     if (not row.get("fastq_aspera") and not row.get("fastq_1")) or download_method == "sratools":
         branch = "sratools"
     return branch
+
+
+def ftp_fasp_only(row, download_method):
+    """True for a run with a fasp link (fastq_aspera) but no FTP link
+    (fastq_1) under download_method = 'ftp'.
+
+    Upstream's `branch` closure keeps such a run on the FTP arm and passes
+    an empty `fastq_1` to SRA_FASTQ_FTP, which fails on the missing URL. It
+    is not link-less, so the per-run sra-tools fallback does not take it
+    either. Reject the row loudly instead of emitting local ngs/fastq paths
+    that no rule ever produces.
+    """
+    return (
+        download_method == "ftp"
+        and not row.get("fastq_1")
+        and bool(row.get("fastq_aspera"))
+    )
+
+
+def ftp_fasp_only_message(row):
+    run_id = row.get("run_accession") or row.get("id", "")
+    return (
+        "{} has no FTP link (fastq_1) but has a fasp link (fastq_aspera); "
+        "download_method = 'ftp' routes this run to the FTP arm upstream, "
+        "where SRA_FASTQ_FTP fails on the empty fastq_1. Re-run with "
+        "download_method = 'aspera'.".format(run_id)
+    )
 
 
 def row_skipped_by_opt_out(row, download_method, sra_tools_fallback):
@@ -199,10 +233,15 @@ def build_pipeline_map(row, lookup, pipeline, strandedness, outdir, download_met
     sample = (lookup.get("sample_label") if lookup else "") or default_sample(row)
     prefix = (lookup.get("sample_name") if lookup else "") or row["id"]
 
-    if skip_download or row_skipped_by_opt_out(row, download_method, sra_tools_fallback):
-        # No download branch will produce local FastQ for this row (either
-        # --skip_download or an explicit sra_tools_fallback=false opt-out):
-        # keep the ENA links from the metadata instead of dangling local paths.
+    if skip_download:
+        # No download happens (--skip_download): keep the ENA links from the
+        # metadata instead of local FastQ paths.
+        fq1, fq2 = row.get("fastq_1", ""), row.get("fastq_2", "")
+    elif ftp_fasp_only(row, download_method):
+        raise ValueError(ftp_fasp_only_message(row))
+    elif row_skipped_by_opt_out(row, download_method, sra_tools_fallback):
+        # An explicit sra_tools_fallback=false opt-out leaves the row with no
+        # download branch: keep the ENA links instead of dangling local paths.
         fq1, fq2 = row.get("fastq_1", ""), row.get("fastq_2", "")
     else:
         branch = final_branch(row, download_method)
@@ -345,6 +384,14 @@ def main():
             "Invalid option for '--sample_mapping_fields': {}.\n"
             "Valid options: {}".format(mapping_fields, ", ".join(keys))
         )
+
+    if not skip_download:
+        # Fail before writing any samplesheet/mappings output: a fasp-only row
+        # under download_method = 'ftp' would otherwise get local ngs/fastq
+        # paths that no rule downloads (and the ftp rule fails on it anyway).
+        for row in rows:
+            if ftp_fasp_only(row, download_method):
+                sys.exit("ERROR: " + ftp_fasp_only_message(row))
 
     samplesheet_lines = [",".join(quote(k) for k in keys)]
     mapping_lines = [",".join(quote(f) for f in fields)] if fields else [""]

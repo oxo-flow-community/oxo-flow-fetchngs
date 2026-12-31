@@ -10,13 +10,17 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import port_testlib as T  # noqa: E402
 from test_branches_flow import RUNINFO_HEADER, runinfo_row  # noqa: E402
 
+sys.path.insert(0, str(T.ROOT / "scripts"))
+import sra_to_samplesheet  # noqa: E402
+
 MAPPING_TEST = (
     'sample_mapping_fields = "experiment_accession,run_accession,sample_accession,'
     'experiment_alias,run_alias,sample_alias,experiment_title,sample_title,sample_description"'
 )
 
 
-def run_samplesheet(test, edits, rows=None, sample="SRR9984183", extra_files=None):
+def run_samplesheet(test, edits, rows=None, sample="SRR9984183", extra_files=None,
+                    script_text=None):
     cmd = T.debug_commands(edits)["sra_to_samplesheet_sra_%s" % sample]
     with T.test_workdir() as tmp:
         T.write_runinfo_owned(tmp, sample, rows or [runinfo_row()], RUNINFO_HEADER)
@@ -24,6 +28,13 @@ def run_samplesheet(test, edits, rows=None, sample="SRR9984183", extra_files=Non
             path = tmp / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
+        if script_text is not None:
+            mutated = tmp / "mutated_sra_to_samplesheet.py"
+            mutated.write_text(script_text, encoding="utf-8")
+            self_cmd = cmd.replace(
+                "scripts/sra_to_samplesheet.py", str(mutated), 1)
+            assert self_cmd != cmd
+            cmd = self_cmd
         result = T.run_rule(tmp, cmd)
         sheet = tmp / "results" / "ngs" / "samplesheet" / ("%s.samplesheet.csv" % sample)
         mappings = tmp / "results" / "ngs" / "samplesheet" / ("%s.mappings.csv" % sample)
@@ -157,7 +168,7 @@ class SamplesheetPipelineTest(unittest.TestCase):
             runinfo_row(
                 id="SRX1_SRR1", run_accession="SRR1",
                 fastq_1="", fastq_2="", md5_1="", md5_2="",
-                single_end="true",
+                fastq_aspera="", single_end="true",
             ),
             runinfo_row(
                 id="SRX2_SRR2", run_accession="SRR2",
@@ -263,6 +274,62 @@ class SamplesheetPipelineTest(unittest.TestCase):
                 values["fastq_1"],
             )
             self.assertNotIn("sra_tools_fallback=false", result.stderr)
+
+
+    def test_ftp_fasp_only_row_fails_loudly_and_mutation(self):
+        # A run with a fasp link (fastq_aspera) but no FTP link (fastq_1)
+        # under download_method = 'ftp' is sent to the FTP arm by upstream's
+        # `branch` closure, where SRA_FASTQ_FTP fails on the empty fastq_1.
+        # It is not link-less, so the sra-tools fallback does not take it.
+        # The samplesheet must fail instead of emitting local ngs/fastq paths
+        # that no rule ever downloads.
+        fasp_row = runinfo_row(
+            id="SRX1_SRR1", run_accession="SRR1",
+            fastq_1="", fastq_2="", md5_1="", md5_2="",
+            fastq_aspera="fasp.example:/v/SRR1_1.fastq.gz",
+            single_end="true",
+        )
+        for label, edits in (("fallback-on", ()), ("fallback-off", T.EDITS_NOFALLBACK)):
+            with self.subTest(label=label):
+                result, rows, maps = run_samplesheet(self, edits, rows=[fasp_row])
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("SRR1 has no FTP link (fastq_1)", result.stderr)
+                self.assertIn("fastq_aspera", result.stderr)
+                self.assertIn("download_method = 'aspera'", result.stderr)
+                self.assertEqual(rows, [])
+                self.assertEqual(maps, [])
+
+        with self.assertRaises(ValueError):
+            sra_to_samplesheet.build_pipeline_map(
+                fasp_row, {}, "", "auto", "results", "ftp", False, True)
+
+        # --skip_download fetches nothing, so the row is still valid there:
+        # ENA links (blank here) are emitted, not local paths.
+        result, rows, _ = run_samplesheet(self, T.EDITS_SKIP, rows=[fasp_row])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        by = dict(zip(rows[0], rows[1]))
+        self.assertEqual(by["fastq_1"], "")
+        self.assertEqual(by["fastq_2"], "")
+
+        # Mutation self-test: removing both guards restores the old behavior
+        # (exit 0 with a dangling local ngs/fastq path for the fasp-only row).
+        script = (T.ROOT / "scripts" / "sra_to_samplesheet.py").read_text(
+            encoding="utf-8")
+        start = script.index(
+            "    if not skip_download:\n        # Fail before writing")
+        end = script.index("    samplesheet_lines =", start)
+        map_block = (
+            "    elif ftp_fasp_only(row, download_method):\n"
+            "        raise ValueError(ftp_fasp_only_message(row))\n"
+        )
+        self.assertIn(map_block, script)
+        mutated = script[:start] + script[end:]
+        mutated = mutated.replace(map_block, "", 1)
+        result, rows, _ = run_samplesheet(
+            self, (), rows=[fasp_row], script_text=mutated)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        by = dict(zip(rows[0], rows[1]))
+        self.assertEqual(by["fastq_1"], "results/ngs/fastq/SRX1_SRR1.fastq.gz")
 
 
 if __name__ == "__main__":
