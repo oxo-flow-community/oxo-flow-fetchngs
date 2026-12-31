@@ -6,6 +6,7 @@ test prerequisites, output preservation and sample selection; these tests
 keep the README aligned with the code and executed tests it describes.
 """
 
+import json
 import os
 import re
 import shutil
@@ -450,6 +451,50 @@ class ReadmeLifecycleHookAccuracyTest(unittest.TestCase):
             self.assertIn("on_complete", cluster_text)
             self.assertIn("cluster submit", cluster_text)
             self.assertIn("not supported", cluster_text)
+
+
+class ReadmeDownloadMethodScopeTest(unittest.TestCase):
+    UPSTREAM_COMMIT = "a41a9e370a3731188c713ac1a374ea10084f2491"
+    UPSTREAM_VALUES = ("aspera", "aws", "fastq-dl", "ftp", "sratools")
+    SUPPORTED = ["ftp", "sratools", "aspera", "fastq-dl"]
+
+    def test_scope_table_and_fail_fast_claims_match_code_and_metadata(self):
+        section = _section(README_TEXT, r"^## Download method scope\s*$")
+        for value in self.UPSTREAM_VALUES:
+            self.assertIn("`%s`" % value, section)
+        self.assertIn(self.UPSTREAM_COMMIT, section)
+        self.assertIn("https://github.com/nf-core/fetchngs", section)
+        self.assertRegex(section, r"`aws`\s*\|\s*\*\*not ported")
+        self.assertIn(
+            "invalid value 'aws' for config 'download_method'. "
+            "Allowed: [ftp, sratools, aspera, fastq-dl]",
+            section,
+        )
+        self.assertIn("any other string", section)
+        self.assertIn("mutation self-tests", section)
+
+        match = re.search(
+            r'^download_method\s*=\s*\{\s*default\s*=\s*"ftp",'
+            r'\s*choices\s*=\s*\[([^\]]*)\]\s*\}',
+            MAIN_TEXT, re.MULTILINE,
+        )
+        self.assertIsNotNone(match)
+        self.assertEqual(re.findall(r'"([^"]+)"', match.group(1)), self.SUPPORTED)
+
+        metadata = json.loads(_read("metadata.json"))
+        excluded = " ".join(metadata["excluded"])
+        self.assertIn("--download_method aws", excluded)
+        self.assertIn(self.UPSTREAM_COMMIT, excluded)
+        self.assertIn("invalid value 'aws'", excluded)
+        self.assertIn("non-zero exit before any rule is planned", excluded)
+        not_applicable = " ".join(metadata["not_applicable"])
+        self.assertIn("force_sratools_download", not_applicable)
+        self.assertIn("publish_dir_mode", not_applicable)
+
+        # The porting notes carry the same fail-fast boundary.
+        self.assertIn("download method selection", PORTING_TEXT)
+        self.assertIn("invalid value '<value>'", PORTING_TEXT)
+        self.assertIn("force_sratools_download", PORTING_TEXT)
 
 
 if __name__ == "__main__":

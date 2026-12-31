@@ -255,7 +255,7 @@ overrides):
 | `out_dir` | `results` | directory | output root (`results/ngs/`, `results/proteomics/`, `results/pipeline_info/`) |
 | `input` | `test/fixtures/ids.txt` | path | ids file, one SRA/ENA/DDBJ/GEO accession or PRIDE `PXD…` id per line; validated in full by `check_ids`; keep in sync with `[[sample_groups]]` or override with `--samples @sheet.tsv` |
 | `ena_metadata_fields` | (empty) | comma list | empty = upstream default ENA metadata fields; a custom list must include `run_accession`, `experiment_accession`, `library_layout`, `fastq_ftp` and `fastq_md5` (checked at startup by `check_ids`); optional fields such as `fastq_aspera` may be omitted |
-| `download_method` | `ftp` | `ftp`, `sratools`, `aspera`, `fastq-dl` | selects the download branch; `aws` is not ported — see [Excluded upstream branches](#excluded-upstream-branches) |
+| `download_method` | `ftp` | `ftp`, `sratools`, `aspera`, `fastq-dl` | selects the download branch; upstream 2.0.0's `aws` is not ported and, like any value outside these choices, fails fast at config validation — see [Download method scope](#download-method-scope) |
 | `extra_fastqdl_args` | (empty) | fastq-dl flags | extra flags for `fastq-dl`, e.g. `--protocol https` (`extra_fastqdl_args='--protocol https'`) |
 | `skip_download` | `false` | bool | fetch metadata (and PRIDE file list), write samplesheet/report, download no FastQ/PRIDE files; FastQ columns carry ENA links. Upstream 2.0.0 renamed `--skip_fastq_download`; the old name is not declared |
 | `sample_names` | (empty) | CSV/TSV path | columns `accession`, `name`, optional `sample`; names FastQ files/samples from metadata templates and enables the NCBI GEO lookup for GSM rows or `geo_*`/`ncbi_*` fields; not available with `fastq-dl`; see the upstream [naming documentation](https://nf-co.re/fetchngs/usage#naming-samples-and-fastq-files) and `test/fixtures/sample_names*.csv`; problems stop the run before download and are listed in `ngs/samplesheet/sample_names_report.tsv` |
@@ -298,6 +298,30 @@ live in [PORTING.md](PORTING.md).
 | `--sample_names` | `sra_sample_names` resolves run/experiment/sample/study precedence, collisions and the 200-character limit, with NCBI GEO lookup for GSM/geo/ncbi fields and a report; validation runs after metadata fetch but before any download |
 | PRIDE (`PXD…`) | `pride_files_metadata` lists project files (JSON-validated) and `pride_download` selects `proteomics_file_categories` + SDRF, downloads with `pride_timeout_seconds` timeouts and checksum/size verification, then atomically publishes under `proteomics/files/<PXD>/` |
 | completion / versions | `scripts/pipeline_completion.sh` has the upstream summary logic but lifecycle hooks are not declared because standalone `cluster submit` rejects them (`run` and `run --profile` execute them if declared; no email is sent); `versions.yml` is available via `oxo-flow report --versions-yml` |
+
+## Download method scope
+
+Upstream `nf-core/fetchngs` 2.0.0
+([`nextflow_schema.json`](https://github.com/nf-core/fetchngs/blob/a41a9e370a3731188c713ac1a374ea10084f2491/nextflow_schema.json)
+`download_method.enum`, and the `branch` closure in
+[`subworkflows/local/sra_fetch_fastq/main.nf`](https://github.com/nf-core/fetchngs/blob/a41a9e370a3731188c713ac1a374ea10084f2491/subworkflows/local/sra_fetch_fastq/main.nf))
+accepts five values: `aspera`, `aws`, `fastq-dl`, `ftp` and `sratools`. The
+port's config boundary (`main.oxoflow` `download_method` choices) accepts the
+four ported values and rejects every other value before any rule is planned
+(`scripts/sra_to_samplesheet.py` repeats the same guard for direct invocation):
+
+| upstream `download_method` value | port status | oxo-flow handling |
+|---|---|---|
+| `ftp` (upstream default) | supported | `sra_fastq_ftp` plus the upstream per-run sra-tools fallback |
+| `sratools` | supported | `sra_prefetch` + `sra_fastq_sratools` (`*_dbgap` variants with `dbgap_key`) |
+| `aspera` | supported | `sra_fastq_aspera` with the per-run FTP/sra-tools fallbacks |
+| `fastq-dl` | supported | `sra_fastq_fastqdl` + unconditional per-run sra-tools fallback (`--sample_names` rejected as upstream) |
+| `aws` | **not ported — fail-fast** | config validation exits non-zero before planning: `Error: invalid value 'aws' for config 'download_method'. Allowed: [ftp, sratools, aspera, fastq-dl]` (see [Excluded upstream branches](#excluded-upstream-branches)) |
+| any other string (e.g. `bogus`) | rejected — fail-fast | same `invalid value '<value>'` error naming the value and the allowed set |
+
+The boundary is covered by executed dry-run tests for all five upstream
+values plus an invalid value, and by mutation self-tests showing that
+weakening the config choices lets `aws` plan a run with no download rule.
 
 ## Excluded upstream branches
 
@@ -348,7 +372,7 @@ live in [PORTING.md](PORTING.md).
   rule and the samplesheet rather than silently skipped (upstream's branch
   sends it to the FTP arm, which fails on the empty `fastq_1`; the fallback
   only takes runs with neither link) — use `download_method = "aspera"`.
-  `--download_method aws` is not ported (see "Excluded upstream branches").
+  `--download_method aws` is not ported and is rejected at config validation (see [Download method scope](#download-method-scope)).
 - **Sequential per-id work:** each rule instance processes the runs of one
   input id sequentially (upstream runs per-run processes in parallel); `-j`
   parallelism applies across input ids. PRIDE files are downloaded
@@ -401,7 +425,9 @@ branch suites (real rendered rule shells with deterministic fixtures and
 stubbed network tools for FTP/sra-tools/Aspera/fastq-dl, fallback and dbGaP
 branches, `skip_download`, `--sample_names`, PRIDE, all `nf_core_pipeline`
 targets, failure/rerun/stale cleanup, completion-manifest content and
-cleanup), a dry-run matrix across all methods/pipelines and a debug wildcard
+cleanup), a dry-run matrix across all five upstream `download_method` values
+(all supported methods, with unported `aws` and invalid values failing closed,
+plus mutation self-tests) and all `nf_core_pipeline` targets, and a debug wildcard
 check, workflow/metadata consistency checks, README/config consistency tests
 (config table keys/defaults, Python prerequisite, backup location,
 failure-injection coverage and lifecycle-hook behavior on local `run`,

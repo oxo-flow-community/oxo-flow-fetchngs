@@ -332,5 +332,46 @@ class SamplesheetPipelineTest(unittest.TestCase):
         self.assertEqual(by["fastq_1"], "results/ngs/fastq/SRX1_SRR1.fastq.gz")
 
 
+class DownloadMethodScriptGuardTest(unittest.TestCase):
+    def run_script(self, tmp, method, script=None):
+        script_path = T.ROOT / "scripts" / "sra_to_samplesheet.py"
+        if script is not None:
+            script_path = tmp / "mutated_sra_to_samplesheet.py"
+            script_path.write_text(script, encoding="utf-8")
+        cmd = (
+            'python3 %s in.tsv out.csv map.csv results "" auto "" %s "" false'
+            % (script_path, method)
+        )
+        return T.run_rule(tmp, cmd)
+
+    def test_script_rejects_unported_and_invalid_download_methods_and_mutation(self):
+        for method in ("aws", "bogus"):
+            with self.subTest(method=method):
+                with T.test_workdir() as tmp:
+                    T.write_tsv(tmp / "in.tsv", [runinfo_row()], RUNINFO_HEADER)
+                    result = self.run_script(tmp, method)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("invalid value '%s'" % method, result.stderr)
+                    self.assertIn(
+                        "Allowed: [ftp, sratools, aspera, fastq-dl]", result.stderr)
+                    self.assertFalse((tmp / "out.csv").exists())
+                    self.assertFalse((tmp / "map.csv").exists())
+
+            # Mutation self-test: removing the script guard lets the script
+            # write samplesheet outputs for the unsupported value.
+            with T.test_workdir() as tmp:
+                T.write_tsv(tmp / "in.tsv", [runinfo_row()], RUNINFO_HEADER)
+                script = (
+                    T.ROOT / "scripts" / "sra_to_samplesheet.py"
+                ).read_text(encoding="utf-8")
+                start = script.index(
+                    "    if download_method not in SUPPORTED_DOWNLOAD_METHODS:\n")
+                end = script.index("\n    with open(tsv_in", start)
+                mutated = script[:start] + script[end:]
+                result = self.run_script(tmp, method, script=mutated)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue((tmp / "out.csv").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

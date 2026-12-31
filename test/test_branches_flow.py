@@ -2,6 +2,7 @@
 """Executed offline tests for PRIDE, sample_names, aggregates, gates and mutation."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -764,6 +765,172 @@ class GateMatrixTest(unittest.TestCase):
             proc, text = dry_run(*bad_args)
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn(needle, text)
+
+
+def dry_run_workflow_text(text, *args):
+    """Run dry-run on a mutated workflow copy (mutation self-tests)."""
+    tmp = Path(tempfile.mkdtemp(prefix="fetchngs-mut-"))
+    try:
+        (tmp / "main.oxoflow").write_text(text, encoding="utf-8")
+        for entry in ("scripts", "test", "envs"):
+            os.symlink(T.ROOT / entry, tmp / entry)
+        proc = subprocess.run(
+            [T.require_oxo(), "dry-run", "main.oxoflow", *args],
+            cwd=tmp, capture_output=True, text=True, timeout=120,
+        )
+        return proc, proc.stdout + proc.stderr
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+class DownloadMethodBoundaryTest(unittest.TestCase):
+    # nf-core/fetchngs 2.0.0 at a41a9e370a3731188c713ac1a374ea10084f2491:
+    # nextflow_schema.json `download_method.enum`
+    UPSTREAM_VALUES = ("aspera", "aws", "fastq-dl", "ftp", "sratools")
+    SUPPORTED = ("ftp", "sratools", "aspera", "fastq-dl")
+    EXCLUDED = ("aws",)
+    CHOICES_LINE = (
+        'download_method = { default = "ftp", '
+        'choices = ["ftp", "sratools", "aspera", "fastq-dl"] }'
+    )
+
+    def fail_message(self, value):
+        return (
+            "Error: invalid value '%s' for config 'download_method'. "
+            "Allowed: [ftp, sratools, aspera, fastq-dl]" % value
+        )
+
+    def test_config_choices_cover_upstream_enum_and_no_aws_rule(self):
+        match = re.search(
+            r'^download_method\s*=\s*\{\s*default\s*=\s*"([^"]+)",'
+            r'\s*choices\s*=\s*\[([^\]]*)\]\s*\}',
+            T.MAIN_TEXT, re.MULTILINE,
+        )
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group(1), "ftp")
+        choices = re.findall(r'"([^"]+)"', match.group(2))
+        self.assertEqual(choices, list(self.SUPPORTED))
+        self.assertEqual(set(choices) | set(self.EXCLUDED), set(self.UPSTREAM_VALUES))
+        self.assertEqual(set(choices) & set(self.EXCLUDED), set())
+        # Every download_method gate uses a ported value; no rule silently
+        # carries an unreachable aws branch.
+        gates = set(re.findall(r'config\.download_method == "([^"]+)"', T.MAIN_TEXT))
+        self.assertTrue(gates)
+        self.assertLessEqual(gates, set(self.SUPPORTED))
+        self.assertNotIn('download_method == "aws"', T.MAIN_TEXT)
+        self.assertNotIn("download_method == 'aws'", T.MAIN_TEXT)
+        # Same-class sweep: the other upstream 2.0.0 enum parameter,
+        # nf_core_pipeline, is fully supported (10 values + empty default);
+        # the generic/deprecated upstream enums are deliberately not declared.
+        nf_match = re.search(
+            r'^nf_core_pipeline\s*=\s*\{\s*default\s*=\s*"",'
+            r'\s*choices\s*=\s*\[([^\]]*)\]',
+            T.MAIN_TEXT, re.MULTILINE,
+        )
+        self.assertIsNotNone(nf_match)
+        self.assertEqual(
+            re.findall(r'"([^"]*)"', nf_match.group(1)),
+            ["", "ampliseq", "atacseq", "detaxizer", "mag", "metatdenovo",
+             "rnaseq", "sarek", "taxprofiler", "viralmetagenome", "viralrecon"],
+        )
+        self.assertNotRegex(
+            T.MAIN_TEXT,
+            r"(?m)^(?:force_sratools_download|skip_fastq_download|publish_dir_mode)\s*=",
+        )
+
+    def test_all_five_upstream_values_and_invalid_value_executed(self):
+        default_proc, default_text = dry_run()
+        self.assertEqual(default_proc.returncode, 0, default_text[-800:])
+        default_rules = plan_rules(default_text)
+        self.assertEqual(len(default_rules), 28)
+        self.assertIn("sra_fastq_ftp_sra_SRR9984183", default_rules)
+        # Explicit default ftp plans the identical rule set.
+        ftp_proc, ftp_text = dry_run("--download_method", "ftp")
+        self.assertEqual(ftp_proc.returncode, 0, ftp_text[-800:])
+        self.assertEqual(plan_rules(ftp_text), default_rules)
+
+        for method, present, absent in (
+            ("sratools",
+             ["sra_prefetch_sra_SRR9984183", "sra_fastq_sratools_sra_SRR9984183"],
+             ["sra_fastq_ftp_sra_SRR9984183", "sra_fastq_aspera_sra_SRR9984183",
+              "sra_fastq_fastqdl_sra_SRR9984183", "sra_prefetch_fallback_sra_SRR9984183"]),
+            ("aspera",
+             ["sra_fastq_aspera_sra_SRR9984183",
+              "sra_fastq_ftp_aspera_fallback_sra_SRR9984183",
+              "sra_prefetch_fallback_sra_SRR9984183"],
+             ["sra_fastq_ftp_sra_SRR9984183", "sra_fastq_fastqdl_sra_SRR9984183"]),
+            ("fastq-dl",
+             ["sra_fastq_fastqdl_sra_SRR9984183",
+              "sra_prefetch_fallback_sra_SRR9984183",
+              "sra_fastq_sratools_fallback_sra_SRR9984183"],
+             ["sra_fastq_ftp_sra_SRR9984183", "sra_fastq_sratools_sra_SRR9984183",
+              "sra_fastq_aspera_sra_SRR9984183"]),
+        ):
+            with self.subTest(method=method):
+                proc, text = dry_run("--download_method", method)
+                self.assertEqual(proc.returncode, 0, text[-800:])
+                rules = plan_rules(text)
+                for name in present:
+                    self.assertIn(name, rules)
+                for name in absent:
+                    self.assertNotIn(name, rules)
+
+        for value in ("aws", "bogus"):
+            with self.subTest(invalid=value):
+                proc, text = dry_run("--download_method", value)
+                self.assertNotEqual(proc.returncode, 0, text[-800:])
+                self.assertIn(self.fail_message(value), text)
+                self.assertNotIn("Plan:", text)
+                self.assertNotIn("would run", text)
+        # --download_method=<value> takes the same fail-fast path.
+        proc, text = dry_run("--download_method=aws")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn(self.fail_message("aws"), text)
+        self.assertNotIn("Plan:", text)
+
+    def test_validation_weakening_mutation_plans_silently(self):
+        # Mutation self-test: weakening the config choices lets aws pass the
+        # boundary and plan a run with zero download rules (the samplesheet
+        # script guard catches it only once that rule runs); the fail-closed
+        # assertions above catch the regression before any rule is planned.
+        self.assertIn(self.CHOICES_LINE, T.MAIN_TEXT)
+        download_rules = (
+            "sra_fastq_ftp_sra_SRR9984183",
+            "sra_prefetch_sra_SRR9984183",
+            "sra_fastq_sratools_sra_SRR9984183",
+            "sra_fastq_fastqdl_sra_SRR9984183",
+            "sra_prefetch_fallback_sra_SRR9984183",
+            "sra_fastq_sratools_fallback_sra_SRR9984183",
+            "sra_fastq_aspera_sra_SRR9984183",
+            "sra_fastq_ftp_aspera_fallback_sra_SRR9984183",
+        )
+        mutations = {
+            "choices-removed": T.MAIN_TEXT.replace(
+                self.CHOICES_LINE, 'download_method = { default = "ftp" }', 1),
+            "aws-allowed": T.MAIN_TEXT.replace(
+                self.CHOICES_LINE,
+                'download_method = { default = "ftp", '
+                'choices = ["ftp", "sratools", "aspera", "fastq-dl", "aws"] }',
+                1,
+            ),
+        }
+        for label, mutated in mutations.items():
+            with self.subTest(mutation=label):
+                self.assertNotEqual(mutated, T.MAIN_TEXT)
+                for value in ("aws", "bogus"):
+                    proc, text = dry_run_workflow_text(
+                        mutated, "--download_method", value)
+                    if label == "aws-allowed" and value == "bogus":
+                        self.assertNotEqual(proc.returncode, 0)
+                        self.assertIn("invalid value 'bogus'", text)
+                        continue
+                    self.assertEqual(proc.returncode, 0, text[-800:])
+                    self.assertIn("Plan: would run:", text)
+                    rules = plan_rules(text)
+                    self.assertEqual(len(rules), 19)
+                    self.assertIn("sra_to_samplesheet_sra_SRR9984183", rules)
+                    for name in download_rules:
+                        self.assertNotIn(name, rules)
 
 
 class RuleShellIntegrationTest(unittest.TestCase):
